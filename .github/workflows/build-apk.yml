@@ -3,12 +3,18 @@ name: Build Debug APK & Release
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
     tags:
       - 'v*'
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-apk:
@@ -34,29 +40,46 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug --no-daemon
 
+      - name: Prepare versioned APK filename
+        id: apk
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            VERSION_NAME="$(grep -oE 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)"
+            if [[ -n "$VERSION_NAME" ]]; then
+              TAG="v${VERSION_NAME}"
+            else
+              TAG="v1.0.${{ github.run_number }}"
+            fi
+          fi
+
+          APK_NAME="PureTube-${TAG}.apk"
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=dist/${APK_NAME}" >> "$GITHUB_OUTPUT"
+
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: puretube-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: PureTube-${{ steps.apk.outputs.tag }}
+          path: ${{ steps.apk.outputs.apk_path }}
 
       - name: Publish APK to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            TAG="${{ github.ref_name }}"
-            TITLE="PureTube ${TAG}"
-          else
-            TAG="v1.0.${{ github.run_number }}"
-            TITLE="PureTube ${TAG}"
-          fi
+          TAG="${{ steps.apk.outputs.tag }}"
+          APK_PATH="${{ steps.apk.outputs.apk_path }}"
+          TITLE="PureTube ${TAG}"
 
-          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_PATH" --clobber
           else
             gh release create "$TAG" "$APK_PATH" \
               --title "$TITLE" \
-              --notes "Automated PureTube debug build from commit ${GITHUB_SHA::7}."
+              --notes "Automated PureTube debug build (${{ steps.apk.outputs.apk_name }}) from commit ${GITHUB_SHA::7}."
           fi

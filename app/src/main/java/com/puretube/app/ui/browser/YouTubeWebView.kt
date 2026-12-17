@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.selection.toggleable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.puretube.app.BuildConfig
 import com.puretube.app.data.adblock.AdBlockFilter
 import com.puretube.app.data.adblock.CosmeticCss
 import com.puretube.app.data.extractor.StreamRepository
@@ -730,6 +731,15 @@ private fun PureTubeSettingsSheet(
                     }
                 }
             }
+
+            Text(
+                text = "Phiên bản v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                style = MaterialTheme.typography.labelSmall,
+                color = BrowserMutedText.copy(alpha = 0.72f),
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(top = 4.dp)
+            )
         }
     }
 }
