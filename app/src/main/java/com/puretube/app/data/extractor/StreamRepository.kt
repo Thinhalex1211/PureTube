@@ -24,6 +24,10 @@ import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.IOException
 import java.net.URI
 import java.net.URLDecoder
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -479,10 +483,22 @@ class StreamRepository(
     }
 
     private fun resolveUploadDateText(info: StreamInfo): String {
+        val offsetDateTime = info.uploadDate?.offsetDateTime()
+        if (offsetDateTime != null) {
+            return offsetDateTime.toLocalDate().format(VI_DATE_FORMATTER)
+        }
         val textual = info.textualUploadDate?.trim().orEmpty()
-        if (textual.isNotEmpty()) return textual
-        val offsetDate = info.uploadDate?.offsetDateTime()?.toLocalDate()
-        return offsetDate?.toString().orEmpty()
+        if (textual.isEmpty()) return ""
+
+        // YouTube often places raw ISO-8601 timestamps into textualUploadDate
+        runCatching { OffsetDateTime.parse(textual).toLocalDate() }
+            .getOrNull()
+            ?.let { return it.format(VI_DATE_FORMATTER) }
+        runCatching { LocalDate.parse(textual) }
+            .getOrNull()
+            ?.let { return it.format(VI_DATE_FORMATTER) }
+
+        return textual
     }
 
     private fun resolveDescriptionText(description: Description?): String {
@@ -510,6 +526,8 @@ class StreamRepository(
 
     companion object {
         private const val MAX_RELATED_VIDEOS = 25
+        private val VI_DATE_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("d 'thg' M, yyyy", Locale.forLanguageTag("vi-VN"))
         private val RESOLUTION_DIGITS_REGEX = Regex("(\\d+)p")
         private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
 

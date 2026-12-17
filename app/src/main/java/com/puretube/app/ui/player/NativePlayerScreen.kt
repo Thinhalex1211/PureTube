@@ -5,10 +5,10 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,14 +32,15 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.HighQuality
@@ -48,7 +50,6 @@ import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -70,9 +71,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,6 +85,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,6 +96,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.puretube.app.R
+import com.puretube.app.data.extractor.CommentsUiState
 import com.puretube.app.data.extractor.RelatedVideoItem
 import com.puretube.app.data.extractor.VideoQualityOption
 import com.puretube.app.player.PlaybackProgress
@@ -100,6 +105,17 @@ import com.puretube.app.player.PlayerUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
+
+enum class SeekDirection {
+    BACKWARD,
+    FORWARD
+}
+
+data class DoubleTapSeekFeedback(
+    val direction: SeekDirection,
+    val totalSeconds: Int,
+    val token: Long
+)
 
 /**
  * Stateful host composable connecting [PlayerManager] flows to [NativePlayerContent].
@@ -116,22 +132,34 @@ fun NativePlayerScreen(
     modifier: Modifier = Modifier
 ) {
     val uiState by playerManager.uiState.collectAsStateWithLifecycle()
+    val commentsState by playerManager.commentsState.collectAsStateWithLifecycle()
     val player by playerManager.player.collectAsStateWithLifecycle()
 
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
     var showSpeedSheet by rememberSaveable { mutableStateOf(false) }
     var showQualitySheet by rememberSaveable { mutableStateOf(false) }
+    var showCommentsSheet by rememberSaveable { mutableStateOf(false) }
     var isDescriptionExpanded by rememberSaveable(uiState.videoId) { mutableStateOf(false) }
     var interactionTick by remember { mutableLongStateOf(0L) }
+    var seekFeedback by remember { mutableStateOf<DoubleTapSeekFeedback?>(null) }
 
     LaunchedEffect(isInPipMode) {
         if (isInPipMode) {
             showSpeedSheet = false
             showQualitySheet = false
+            showCommentsSheet = false
+            seekFeedback = null
         }
     }
 
-    // Only poll playback progress while controls overlay is actively visible
+    LaunchedEffect(seekFeedback?.token) {
+        val current = seekFeedback ?: return@LaunchedEffect
+        delay(DOUBLE_TAP_FEEDBACK_MS)
+        if (seekFeedback?.token == current.token) {
+            seekFeedback = null
+        }
+    }
+
     val shouldPollProgress = !isInPipMode &&
         controlsVisible &&
         !uiState.isLoadingStreams &&
@@ -144,12 +172,12 @@ fun NativePlayerScreen(
         }
     }
 
-    // Auto-hide controls after ~3 seconds while playing
     LaunchedEffect(
         controlsVisible,
         uiState.isPlaying,
         showSpeedSheet,
         showQualitySheet,
+        showCommentsSheet,
         isInPipMode,
         interactionTick
     ) {
@@ -157,6 +185,7 @@ fun NativePlayerScreen(
             uiState.isPlaying &&
             !showSpeedSheet &&
             !showQualitySheet &&
+            !showCommentsSheet &&
             !isInPipMode
         ) {
             delay(CONTROLS_AUTO_HIDE_MS)
@@ -164,32 +193,59 @@ fun NativePlayerScreen(
         }
     }
 
+    val openWebViewFallback: () -> Unit = {
+        val targetUrl = uiState.watchUrl.ifBlank {
+            if (uiState.videoId.isNotBlank()) {
+                "https://m.youtube.com/watch?v=${uiState.videoId}"
+            } else {
+                "https://m.youtube.com"
+            }
+        }
+        onOpenWebViewFallback(targetUrl)
+    }
+
+    val performDoubleTapSeek: (SeekDirection) -> Unit = { direction ->
+        if (!uiState.isLoadingStreams && uiState.errorMessage == null) {
+            if (direction == SeekDirection.BACKWARD) {
+                playerManager.seekBack10s()
+            } else {
+                playerManager.seekForward10s()
+            }
+            val prev = seekFeedback
+            val nextSeconds = if (prev != null && prev.direction == direction) {
+                prev.totalSeconds + SEEK_STEP_SECONDS
+            } else {
+                SEEK_STEP_SECONDS
+            }
+            seekFeedback = DoubleTapSeekFeedback(
+                direction = direction,
+                totalSeconds = nextSeconds,
+                token = (prev?.token ?: 0L) + 1L
+            )
+        }
+    }
+
     NativePlayerContent(
         uiState = uiState,
+        commentsState = commentsState,
         progressFlow = playerManager.progress,
         player = player,
         isInPipMode = isInPipMode,
         isLandscape = isLandscape,
         controlsVisible = controlsVisible,
         isDescriptionExpanded = isDescriptionExpanded,
+        doubleTapSeekFeedback = seekFeedback,
         onToggleDescription = { isDescriptionExpanded = !isDescriptionExpanded },
         onToggleControls = {
             controlsVisible = !controlsVisible
             interactionTick++
         },
+        onDoubleTapSeek = performDoubleTapSeek,
         onKeepControlsAlive = { interactionTick++ },
         onBack = onBack,
         onTogglePlayPause = {
             interactionTick++
             playerManager.togglePlayPause()
-        },
-        onSeekBack10s = {
-            interactionTick++
-            playerManager.seekBack10s()
-        },
-        onSeekForward10s = {
-            interactionTick++
-            playerManager.seekForward10s()
         },
         onSeekTo = { positionMs ->
             interactionTick++
@@ -203,6 +259,9 @@ fun NativePlayerScreen(
             interactionTick++
             showQualitySheet = true
         },
+        onOpenCommentsSheet = {
+            showCommentsSheet = true
+        },
         onEnterPip = {
             controlsVisible = false
             onEnterPip()
@@ -212,18 +271,11 @@ fun NativePlayerScreen(
             onToggleOrientation()
         },
         onRetry = playerManager::retryCurrentVideo,
-        onOpenWebViewFallback = {
-            val targetUrl = uiState.watchUrl.ifBlank {
-                if (uiState.videoId.isNotBlank()) {
-                    "https://m.youtube.com/watch?v=${uiState.videoId}"
-                } else {
-                    "https://m.youtube.com"
-                }
-            }
-            onOpenWebViewFallback(targetUrl)
-        },
+        onOpenWebViewFallback = openWebViewFallback,
         onSelectRelatedVideo = { related ->
             controlsVisible = true
+            seekFeedback = null
+            showCommentsSheet = false
             interactionTick++
             playerManager.playVideo(related.videoId)
         },
@@ -253,37 +305,57 @@ fun NativePlayerScreen(
             }
         )
     }
+
+    if (!isInPipMode && showCommentsSheet) {
+        CommentsBottomSheet(
+            state = commentsState,
+            onRetry = playerManager::retryComments,
+            onLoadMore = playerManager::loadMoreComments,
+            onToggleReplies = playerManager::toggleCommentReplies,
+            onLoadMoreReplies = playerManager::loadMoreCommentReplies,
+            onOpenWebViewToComment = {
+                showCommentsSheet = false
+                openWebViewFallback()
+            },
+            onDismiss = {
+                showCommentsSheet = false
+            }
+        )
+    }
 }
 
 /**
  * Presentation composable supporting:
- * - Portrait 16:9 pinned player with scrollable metadata, quick-action chips, and related videos
+ * - Portrait 16:9 pinned player with in-frame Speed/Quality pills, double-tap seek,
+ *   comments preview card, and related videos
  * - Landscape fullscreen immersive player
  * - Clean video-only PiP window
  *
- * Uses a single persistent [PlayerView] (`SurfaceView`, `useController = false`) across mode
- * transitions to avoid surface teardown flicker. Vertical swipe gestures are never attached.
+ * Strictly uses `detectTapGestures` (`onTap` / `onDoubleTap`) — vertical swipe gestures
+ * for brightness or volume are intentionally absent.
  */
 @OptIn(UnstableApi::class)
 @Composable
 fun NativePlayerContent(
     uiState: PlayerUiState,
+    commentsState: CommentsUiState,
     progressFlow: StateFlow<PlaybackProgress>,
     player: Player?,
     isInPipMode: Boolean,
     isLandscape: Boolean,
     controlsVisible: Boolean,
     isDescriptionExpanded: Boolean,
+    doubleTapSeekFeedback: DoubleTapSeekFeedback?,
     onToggleDescription: () -> Unit,
     onToggleControls: () -> Unit,
+    onDoubleTapSeek: (SeekDirection) -> Unit,
     onKeepControlsAlive: () -> Unit,
     onBack: () -> Unit,
     onTogglePlayPause: () -> Unit,
-    onSeekBack10s: () -> Unit,
-    onSeekForward10s: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onOpenSpeedSheet: () -> Unit,
     onOpenQualitySheet: () -> Unit,
+    onOpenCommentsSheet: () -> Unit,
     onEnterPip: () -> Unit,
     onToggleOrientation: () -> Unit,
     onRetry: () -> Unit,
@@ -296,6 +368,8 @@ fun NativePlayerContent(
         controlsVisible &&
         !uiState.isLoadingStreams &&
         uiState.errorMessage == null
+
+    var videoBoxWidthPx by remember { mutableIntStateOf(0) }
 
     Column(
         modifier = modifier
@@ -340,14 +414,49 @@ fun NativePlayerContent(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Tap-only surface to toggle controls (NO vertical swipe gestures for brightness/volume)
+            // Tap & double-tap gesture surface (NO vertical drag gestures)
             if (!isInPipMode) {
+                val latestSeekFeedback by rememberUpdatedState(doubleTapSeekFeedback)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .onSizeChanged { videoBoxWidthPx = it.width }
                         .pointerInput(Unit) {
-                            detectTapGestures(onTap = { onToggleControls() })
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    val activeFeedback = latestSeekFeedback
+                                    val width = videoBoxWidthPx
+                                    if (activeFeedback != null && width > 0) {
+                                        val tappedSameZone = when (activeFeedback.direction) {
+                                            SeekDirection.BACKWARD -> offset.x < width * 0.4f
+                                            SeekDirection.FORWARD -> offset.x > width * 0.6f
+                                        }
+                                        if (tappedSameZone) {
+                                            onDoubleTapSeek(activeFeedback.direction)
+                                            return@detectTapGestures
+                                        }
+                                    }
+                                    onToggleControls()
+                                },
+                                onDoubleTap = { offset ->
+                                    val width = videoBoxWidthPx
+                                    if (width <= 0) return@detectTapGestures
+                                    when {
+                                        offset.x < width * 0.4f ->
+                                            onDoubleTapSeek(SeekDirection.BACKWARD)
+                                        offset.x > width * 0.6f ->
+                                            onDoubleTapSeek(SeekDirection.FORWARD)
+                                    }
+                                }
+                            )
                         }
+                )
+            }
+
+            if (!isInPipMode) {
+                DoubleTapSeekVisualOverlay(
+                    feedback = doubleTapSeekFeedback,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
 
@@ -364,8 +473,6 @@ fun NativePlayerContent(
                         onKeepControlsAlive = onKeepControlsAlive,
                         onExitFullscreen = onToggleOrientation,
                         onTogglePlayPause = onTogglePlayPause,
-                        onSeekBack10s = onSeekBack10s,
-                        onSeekForward10s = onSeekForward10s,
                         onSeekTo = onSeekTo,
                         onOpenSpeedSheet = onOpenSpeedSheet,
                         onOpenQualitySheet = onOpenQualitySheet,
@@ -379,9 +486,9 @@ fun NativePlayerContent(
                         onKeepControlsAlive = onKeepControlsAlive,
                         onMinimize = onBack,
                         onTogglePlayPause = onTogglePlayPause,
-                        onSeekBack10s = onSeekBack10s,
-                        onSeekForward10s = onSeekForward10s,
                         onSeekTo = onSeekTo,
+                        onOpenSpeedSheet = onOpenSpeedSheet,
+                        onOpenQualitySheet = onOpenQualitySheet,
                         onEnterFullscreen = onToggleOrientation,
                         onEnterPip = onEnterPip,
                         onOpenWebViewFallback = onOpenWebViewFallback
@@ -411,17 +518,95 @@ fun NativePlayerContent(
         if (!isFullScreenContainer) {
             PortraitVideoDetailsSection(
                 uiState = uiState,
+                commentsState = commentsState,
                 isDescriptionExpanded = isDescriptionExpanded,
                 onToggleDescription = onToggleDescription,
-                onOpenSpeedSheet = onOpenSpeedSheet,
-                onOpenQualitySheet = onOpenQualitySheet,
-                onEnterPip = onEnterPip,
-                onOpenWebViewFallback = onOpenWebViewFallback,
+                onOpenCommentsSheet = onOpenCommentsSheet,
                 onSelectRelatedVideo = onSelectRelatedVideo,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
             )
+        }
+    }
+}
+
+@Composable
+private fun DoubleTapSeekVisualOverlay(
+    feedback: DoubleTapSeekFeedback?,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = feedback?.direction == SeekDirection.BACKWARD,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .fillMaxWidth(0.45f)
+                .fillMaxHeight()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(topEndPercent = 50, bottomEndPercent = 50))
+                    .background(Color.White.copy(alpha = 0.20f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FastRewind,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(32.dp)
+                    )
+                    Text(
+                        text = "« ${feedback?.totalSeconds ?: SEEK_STEP_SECONDS} giây",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                }
+            }
+        }
+
+        androidx.compose.animation.AnimatedVisibility(
+            visible = feedback?.direction == SeekDirection.FORWARD,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxWidth(0.45f)
+                .fillMaxHeight()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(topStartPercent = 50, bottomStartPercent = 50))
+                    .background(Color.White.copy(alpha = 0.20f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FastForward,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(32.dp)
+                    )
+                    Text(
+                        text = "${feedback?.totalSeconds ?: SEEK_STEP_SECONDS} giây »",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                }
+            }
         }
     }
 }
@@ -433,9 +618,9 @@ private fun PortraitInFrameControlsOverlay(
     onKeepControlsAlive: () -> Unit,
     onMinimize: () -> Unit,
     onTogglePlayPause: () -> Unit,
-    onSeekBack10s: () -> Unit,
-    onSeekForward10s: () -> Unit,
     onSeekTo: (Long) -> Unit,
+    onOpenSpeedSheet: () -> Unit,
+    onOpenQualitySheet: () -> Unit,
     onEnterFullscreen: () -> Unit,
     onEnterPip: () -> Unit,
     onOpenWebViewFallback: () -> Unit
@@ -446,15 +631,15 @@ private fun PortraitInFrameControlsOverlay(
             .background(
                 Brush.verticalGradient(
                     0.0f to Color.Black.copy(alpha = 0.72f),
-                    0.35f to Color.Black.copy(alpha = 0.24f),
-                    0.65f to Color.Black.copy(alpha = 0.24f),
-                    1.0f to Color.Black.copy(alpha = 0.82f)
+                    0.35f to Color.Black.copy(alpha = 0.22f),
+                    0.65f to Color.Black.copy(alpha = 0.22f),
+                    1.0f to Color.Black.copy(alpha = 0.84f)
                 )
             )
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Top row strictly inside 16:9 frame
+        // Top bar inside 16:9 frame: Minimize (left) + WebView & PiP (right)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -496,88 +681,71 @@ private fun PortraitInFrameControlsOverlay(
             }
         }
 
-        // Center transport inside 16:9 frame
-        Row(
-            modifier = Modifier.align(Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(20.dp)
+        // Single center Play/Pause button (double-tap left/right handles -10s / +10s)
+        FilledIconButton(
+            onClick = onTogglePlayPause,
+            colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = PlayerAccentRed,
+                contentColor = Color.White
+            ),
+            shape = CircleShape,
+            modifier = Modifier
+                .size(56.dp)
+                .align(Alignment.CenterHorizontally)
         ) {
-            FilledTonalIconButton(
-                onClick = onSeekBack10s,
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = InFrameButtonBg,
-                    contentColor = Color.White
-                ),
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Replay10,
-                    contentDescription = "Tua lùi 10 giây",
+            if (uiState.isBuffering) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 2.5.dp,
                     modifier = Modifier.size(26.dp)
                 )
-            }
-
-            FilledIconButton(
-                onClick = onTogglePlayPause,
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = PlayerAccentRed,
-                    contentColor = Color.White
-                ),
-                shape = CircleShape,
-                modifier = Modifier.size(56.dp)
-            ) {
-                if (uiState.isBuffering) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(26.dp)
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (uiState.isPlaying) {
-                            Icons.Rounded.Pause
-                        } else {
-                            Icons.Rounded.PlayArrow
-                        },
-                        contentDescription = if (uiState.isPlaying) "Tạm dừng" else "Phát",
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
-            }
-
-            FilledTonalIconButton(
-                onClick = onSeekForward10s,
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = InFrameButtonBg,
-                    contentColor = Color.White
-                ),
-                modifier = Modifier.size(48.dp)
-            ) {
+            } else {
                 Icon(
-                    imageVector = Icons.Rounded.Forward10,
-                    contentDescription = "Tua tới 10 giây",
-                    modifier = Modifier.size(26.dp)
+                    imageVector = if (uiState.isPlaying) {
+                        Icons.Rounded.Pause
+                    } else {
+                        Icons.Rounded.PlayArrow
+                    },
+                    contentDescription = if (uiState.isPlaying) "Tạm dừng" else "Phát",
+                    modifier = Modifier.size(32.dp)
                 )
             }
         }
 
-        // Bottom timeline + Fullscreen toggle strictly inside 16:9 frame
+        // Bottom timeline + Speed pill + Quality pill + Fullscreen button
         PlayerProgressSection(
             progressFlow = progressFlow,
             isLiveStream = uiState.isLiveStream,
             onKeepControlsAlive = onKeepControlsAlive,
             onSeekTo = onSeekTo,
             trailingAction = {
-                IconButton(
-                    onClick = onEnterFullscreen,
-                    modifier = Modifier.size(48.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Fullscreen,
-                        contentDescription = "Toàn màn hình",
-                        tint = Color.White,
-                        modifier = Modifier.size(26.dp)
+                    OverlayControlPill(
+                        icon = Icons.Rounded.Speed,
+                        text = formatPlaybackSpeed(uiState.playbackSpeed),
+                        contentDescription = "Tốc độ phát",
+                        onClick = onOpenSpeedSheet
                     )
+                    OverlayControlPill(
+                        icon = Icons.Rounded.HighQuality,
+                        text = qualityChipText(uiState.selectedQuality, uiState.isLiveStream),
+                        contentDescription = "Chất lượng video",
+                        onClick = onOpenQualitySheet
+                    )
+                    IconButton(
+                        onClick = onEnterFullscreen,
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Fullscreen,
+                            contentDescription = "Toàn màn hình",
+                            tint = Color.White,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             },
             modifier = Modifier.fillMaxWidth()
@@ -592,8 +760,6 @@ private fun FullscreenControlsOverlay(
     onKeepControlsAlive: () -> Unit,
     onExitFullscreen: () -> Unit,
     onTogglePlayPause: () -> Unit,
-    onSeekBack10s: () -> Unit,
-    onSeekForward10s: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onOpenSpeedSheet: () -> Unit,
     onOpenQualitySheet: () -> Unit,
@@ -606,8 +772,8 @@ private fun FullscreenControlsOverlay(
             .background(
                 Brush.verticalGradient(
                     0.0f to Color.Black.copy(alpha = 0.80f),
-                    0.30f to Color.Black.copy(alpha = 0.28f),
-                    0.70f to Color.Black.copy(alpha = 0.28f),
+                    0.30f to Color.Black.copy(alpha = 0.25f),
+                    0.70f to Color.Black.copy(alpha = 0.25f),
                     1.0f to Color.Black.copy(alpha = 0.86f)
                 )
             )
@@ -696,166 +862,111 @@ private fun FullscreenControlsOverlay(
             }
         }
 
-        // Center Transport Controls
-        Row(
-            modifier = Modifier.align(Alignment.Center),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(24.dp)
+        // Single center Play/Pause button
+        FilledIconButton(
+            onClick = onTogglePlayPause,
+            colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = PlayerAccentRed,
+                contentColor = Color.White
+            ),
+            shape = CircleShape,
+            modifier = Modifier
+                .size(68.dp)
+                .align(Alignment.Center)
         ) {
-            FilledTonalIconButton(
-                onClick = onSeekBack10s,
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = ControlButtonContainer,
-                    contentColor = Color.White
-                ),
-                modifier = Modifier.size(56.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Replay10,
-                    contentDescription = "Tua lùi 10 giây",
-                    modifier = Modifier.size(28.dp)
+            if (uiState.isBuffering) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(30.dp)
                 )
-            }
-
-            FilledIconButton(
-                onClick = onTogglePlayPause,
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = PlayerAccentRed,
-                    contentColor = Color.White
-                ),
-                shape = CircleShape,
-                modifier = Modifier.size(68.dp)
-            ) {
-                if (uiState.isBuffering) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 3.dp,
-                        modifier = Modifier.size(30.dp)
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (uiState.isPlaying) {
-                            Icons.Rounded.Pause
-                        } else {
-                            Icons.Rounded.PlayArrow
-                        },
-                        contentDescription = if (uiState.isPlaying) "Tạm dừng" else "Phát",
-                        modifier = Modifier.size(36.dp)
-                    )
-                }
-            }
-
-            FilledTonalIconButton(
-                onClick = onSeekForward10s,
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = ControlButtonContainer,
-                    contentColor = Color.White
-                ),
-                modifier = Modifier.size(56.dp)
-            ) {
+            } else {
                 Icon(
-                    imageVector = Icons.Rounded.Forward10,
-                    contentDescription = "Tua tới 10 giây",
-                    modifier = Modifier.size(28.dp)
+                    imageVector = if (uiState.isPlaying) {
+                        Icons.Rounded.Pause
+                    } else {
+                        Icons.Rounded.PlayArrow
+                    },
+                    contentDescription = if (uiState.isPlaying) "Tạm dừng" else "Phát",
+                    modifier = Modifier.size(36.dp)
                 )
             }
         }
 
-        // Bottom Timeline & Fullscreen Action Chips
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-        ) {
-            PlayerProgressSection(
-                progressFlow = progressFlow,
-                isLiveStream = uiState.isLiveStream,
-                onKeepControlsAlive = onKeepControlsAlive,
-                onSeekTo = onSeekTo,
-                trailingAction = {
-                    uiState.selectedQuality?.let { quality ->
-                        Text(
-                            text = quality.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.80f),
-                            modifier = Modifier.padding(end = 6.dp)
+        // Bottom Timeline + Speed, Quality & Exit Fullscreen pills
+        PlayerProgressSection(
+            progressFlow = progressFlow,
+            isLiveStream = uiState.isLiveStream,
+            onKeepControlsAlive = onKeepControlsAlive,
+            onSeekTo = onSeekTo,
+            trailingAction = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OverlayControlPill(
+                        icon = Icons.Rounded.Speed,
+                        text = formatPlaybackSpeed(uiState.playbackSpeed),
+                        contentDescription = "Tốc độ phát",
+                        onClick = onOpenSpeedSheet
+                    )
+                    OverlayControlPill(
+                        icon = Icons.Rounded.HighQuality,
+                        text = qualityChipText(uiState.selectedQuality, uiState.isLiveStream),
+                        contentDescription = "Chất lượng video",
+                        onClick = onOpenQualitySheet
+                    )
+                    IconButton(
+                        onClick = onExitFullscreen,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FullscreenExit,
+                            contentDescription = "Thu nhỏ",
+                            tint = Color.White,
+                            modifier = Modifier.size(26.dp)
                         )
                     }
                 }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+        )
+    }
+}
+
+@Composable
+private fun OverlayControlPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: String,
+    contentDescription: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        color = Color.Black.copy(alpha = 0.58f),
+        contentColor = Color.White,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+        modifier = Modifier.heightIn(min = 40.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                modifier = Modifier.size(16.dp)
             )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = onOpenSpeedSheet,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = ControlButtonContainer,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Speed,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = formatPlaybackSpeed(uiState.playbackSpeed),
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-
-                FilledTonalButton(
-                    onClick = onOpenQualitySheet,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = ControlButtonContainer,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.HighQuality,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = qualityChipText(uiState.selectedQuality, uiState.isLiveStream),
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-
-                Spacer(modifier = Modifier.weight(1f))
-
-                FilledTonalButton(
-                    onClick = onExitFullscreen,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = ControlButtonContainer,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FullscreenExit,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Thu nhỏ",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
         }
     }
 }
@@ -910,7 +1021,7 @@ private fun PlayerProgressSection(
             } else {
                 Text(
                     text = "${formatDurationMs(displayedPositionMs)} / ${formatDurationMs(totalDurationMs)}",
-                    style = MaterialTheme.typography.labelMedium.copy(
+                    style = MaterialTheme.typography.labelSmall.copy(
                         fontFeatureSettings = "tnum"
                     ),
                     color = Color.White
@@ -929,7 +1040,6 @@ private fun PlayerProgressSection(
             modifier = Modifier.fillMaxWidth(),
             contentAlignment = Alignment.CenterStart
         ) {
-            // Unbuffered + buffered background tracks underneath transparent Slider inactive track
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -981,12 +1091,10 @@ private fun PlayerProgressSection(
 @Composable
 private fun PortraitVideoDetailsSection(
     uiState: PlayerUiState,
+    commentsState: CommentsUiState,
     isDescriptionExpanded: Boolean,
     onToggleDescription: () -> Unit,
-    onOpenSpeedSheet: () -> Unit,
-    onOpenQualitySheet: () -> Unit,
-    onEnterPip: () -> Unit,
-    onOpenWebViewFallback: () -> Unit,
+    onOpenCommentsSheet: () -> Unit,
     onSelectRelatedVideo: (RelatedVideoItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1106,99 +1214,14 @@ private fun PortraitVideoDetailsSection(
             }
         }
 
-        item(key = "quick_actions") {
-            Row(
+        item(key = "comments_preview") {
+            CommentsPreviewCard(
+                commentsState = commentsState,
+                onClick = onOpenCommentsSheet,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = onOpenSpeedSheet,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = ActionChipBackground,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Speed,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Tốc độ ${formatPlaybackSpeed(uiState.playbackSpeed)}",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-
-                FilledTonalButton(
-                    onClick = onOpenQualitySheet,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = ActionChipBackground,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.HighQuality,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = qualityChipText(uiState.selectedQuality, uiState.isLiveStream),
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-
-                FilledTonalButton(
-                    onClick = onEnterPip,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = ActionChipBackground,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PictureInPictureAlt,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "PiP",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-
-                FilledTonalButton(
-                    onClick = onOpenWebViewFallback,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = ActionChipBackground,
-                        contentColor = Color.White
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Public,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "WebView dự phòng",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-            }
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            )
         }
 
         item(key = "related_header") {
@@ -1253,6 +1276,124 @@ private fun PortraitVideoDetailsSection(
                     item = item,
                     onClick = { onSelectRelatedVideo(item) }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentsPreviewCard(
+    commentsState: CommentsUiState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        color = CardSurfaceColor,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Bình luận",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                    if (commentsState.commentsCount >= 0 && !commentsState.isCommentsDisabled) {
+                        Text(
+                            text = formatCommentsCount(commentsState.commentsCount),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedMetadataColor
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = "Mở danh sách bình luận",
+                    tint = MutedMetadataColor,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            when {
+                commentsState.isCommentsDisabled -> {
+                    Text(
+                        text = "Tính năng bình luận đã tắt đối với video này.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedMetadataColor
+                    )
+                }
+
+                commentsState.isLoadingInitial -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = PlayerAccentRed,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Đang tải bình luận...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedMetadataColor
+                        )
+                    }
+                }
+
+                commentsState.comments.isNotEmpty() -> {
+                    val topComment = commentsState.comments.first()
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CommentAvatar(
+                            avatarUrl = topComment.authorAvatarUrl,
+                            authorName = topComment.authorName,
+                            size = 24.dp
+                        )
+                        Text(
+                            text = topComment.content,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.88f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                commentsState.errorMessage != null -> {
+                    Text(
+                        text = "Không thể tải bình luận • Chạm để thử lại",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedMetadataColor
+                    )
+                }
+
+                else -> {
+                    Text(
+                        text = "Chưa có bình luận nào",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedMetadataColor
+                    )
+                }
             }
         }
     }
@@ -1511,9 +1652,9 @@ private fun CompactVideoErrorOverlay(
 
 private fun qualityChipText(selected: VideoQualityOption?, isLiveStream: Boolean): String {
     return when {
-        selected != null -> selected.label
+        selected != null -> selected.label.substringBefore(" (")
         isLiveStream -> "Trực tiếp"
-        else -> "Chất lượng"
+        else -> "Tự động"
     }
 }
 
@@ -1527,7 +1668,7 @@ private fun buildVideoMetaLine(
         val views = formatCompactViews(viewCount)
         if (views.isNotBlank()) add(views)
         if (uploadDateText.isNotBlank()) add(uploadDateText)
-        if (!qualityLabel.isNullOrBlank()) add(qualityLabel)
+        if (!qualityLabel.isNullOrBlank()) add(qualityLabel.substringBefore(" ("))
         add(if (expanded) "Thu gọn" else "Xem thêm")
     }
     return parts.joinToString(" • ")
@@ -1570,10 +1711,11 @@ private fun formatDurationMs(durationMs: Long): String {
 }
 
 private const val CONTROLS_AUTO_HIDE_MS = 3_000L
+private const val DOUBLE_TAP_FEEDBACK_MS = 700L
+private const val SEEK_STEP_SECONDS = 10
 private val PlayerAccentRed = Color(0xFFFF3B30)
 private val PlayerSurfaceBackground = Color(0xFF0F0F13)
 private val CardSurfaceColor = Color(0xFF1A1A22)
 private val ActionChipBackground = Color(0xFF1E1E27)
 private val ControlButtonContainer = Color(0xAA1E1E26)
-private val InFrameButtonBg = Color(0x8814141A)
 private val MutedMetadataColor = Color(0xFFB8B8C2)

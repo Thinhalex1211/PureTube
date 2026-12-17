@@ -60,7 +60,11 @@ class MainActivity : ComponentActivity() {
 
         val app = application as PureTubeApp
         preferences = PureTubePreferences(applicationContext)
-        playerManager = PlayerManager(applicationContext, app.streamRepository)
+        playerManager = PlayerManager(
+            context = applicationContext,
+            streamRepository = app.streamRepository,
+            commentsRepository = app.commentsRepository
+        )
         playerManager.connect()
 
         webViewController = YouTubeWebViewController(

@@ -14,6 +14,8 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.puretube.app.data.extractor.CommentsRepository
+import com.puretube.app.data.extractor.CommentsUiState
 import com.puretube.app.data.extractor.ExtractedStreamData
 import com.puretube.app.data.extractor.RelatedVideoItem
 import com.puretube.app.data.extractor.StreamExtractionState
@@ -79,13 +81,16 @@ data class PlaybackProgress(
  */
 class PlayerManager(
     context: Context,
-    private val streamRepository: StreamRepository
+    private val streamRepository: StreamRepository,
+    private val commentsRepository: CommentsRepository
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
+
+    val commentsState: StateFlow<CommentsUiState> = commentsRepository.uiState
 
     private val _progress = MutableStateFlow(PlaybackProgress())
     val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
@@ -241,6 +246,7 @@ class PlayerManager(
             }
 
             _progress.value = PlaybackProgress()
+            commentsRepository.clear()
             _uiState.update {
                 it.copy(
                     videoId = parsedId,
@@ -290,12 +296,14 @@ class PlayerManager(
                             startPositionMs = 0L,
                             playWhenReady = true
                         )
+                        commentsRepository.loadComments(data.videoId, data.watchUrl)
                     } else if (!data.hlsUrl.isNullOrBlank()) {
                         prepareHlsOnController(
                             data = data,
                             hlsUrl = data.hlsUrl,
                             playWhenReady = true
                         )
+                        commentsRepository.loadComments(data.videoId, data.watchUrl)
                     } else {
                         _uiState.update {
                             it.copy(
@@ -409,10 +417,27 @@ class PlayerManager(
             clearMediaItems()
         }
         streamRepository.reset()
+        commentsRepository.clear()
         _progress.value = PlaybackProgress()
         _uiState.update {
             PlayerUiState(playbackSpeed = it.playbackSpeed)
         }
+    }
+
+    fun retryComments() {
+        commentsRepository.retryInitial()
+    }
+
+    fun loadMoreComments() {
+        commentsRepository.loadMoreComments()
+    }
+
+    fun toggleCommentReplies(commentId: String) {
+        commentsRepository.toggleReplies(commentId)
+    }
+
+    fun loadMoreCommentReplies(commentId: String) {
+        commentsRepository.loadMoreReplies(commentId)
     }
 
     fun release() {
@@ -529,7 +554,7 @@ class PlayerManager(
                 description = data.description,
                 isLoadingStreams = false,
                 isBuffering = true,
-                isLiveStream = true,
+                isLiveStream = data.isLiveStream,
                 qualityOptions = emptyList(),
                 selectedQuality = null,
                 relatedVideos = data.relatedVideos,

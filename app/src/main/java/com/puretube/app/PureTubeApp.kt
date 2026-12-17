@@ -1,6 +1,7 @@
 package com.puretube.app
 
 import android.app.Application
+import com.puretube.app.data.extractor.CommentsRepository
 import com.puretube.app.data.extractor.OkHttpDownloader
 import com.puretube.app.data.extractor.StreamRepository
 import org.schabi.newpipe.extractor.NewPipe
@@ -12,6 +13,7 @@ import org.schabi.newpipe.extractor.NewPipe
 class PureTubeApp : Application() {
 
     val streamRepository: StreamRepository by lazy { StreamRepository() }
+    val commentsRepository: CommentsRepository by lazy { CommentsRepository() }
 
     override fun onCreate() {
         super.onCreate()
