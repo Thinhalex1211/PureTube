@@ -1,0 +1,20 @@
+package com.puretube.app
+
+import android.app.Application
+import com.puretube.app.data.extractor.OkHttpDownloader
+import com.puretube.app.data.extractor.StreamRepository
+import org.schabi.newpipe.extractor.NewPipe
+
+/**
+ * Application entry point responsible for initializing NewPipeExtractor once per process
+ * and providing shared repository instances.
+ */
+class PureTubeApp : Application() {
+
+    val streamRepository: StreamRepository by lazy { StreamRepository() }
+
+    override fun onCreate() {
+        super.onCreate()
+        NewPipe.init(OkHttpDownloader())
+    }
+}

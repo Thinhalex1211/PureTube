@@ -1,0 +1,565 @@
+package com.puretube.app.data.extractor
+
+import androidx.core.text.HtmlCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import org.schabi.newpipe.extractor.Image
+import org.schabi.newpipe.extractor.MediaFormat
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.exceptions.ExtractionException
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.AudioTrackType
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
+import org.schabi.newpipe.extractor.stream.Description
+import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
+import org.schabi.newpipe.extractor.stream.VideoStream
+import java.io.IOException
+import java.net.URI
+import java.net.URLDecoder
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Represents a playable quality choice extracted for a YouTube video.
+ *
+ * When [isVideoOnly] is true, [audioUrl] holds the paired audio stream URL for `MergingMediaSource`.
+ * When [isVideoOnly] is false, [videoUrl] is a muxed stream containing both video and audio.
+ */
+data class VideoQualityOption(
+    val id: String,
+    val label: String,
+    val resolution: String,
+    val height: Int,
+    val fps: Int,
+    val bitrate: Int,
+    val codec: String?,
+    val videoUrl: String,
+    val audioUrl: String?,
+    val isVideoOnly: Boolean,
+    val videoMimeType: String?,
+    val audioMimeType: String?
+)
+
+/**
+ * Related video suggestion shown underneath the portrait player.
+ */
+data class RelatedVideoItem(
+    val videoId: String,
+    val title: String,
+    val uploaderName: String,
+    val durationSeconds: Long,
+    val viewCount: Long,
+    val thumbnailUrl: String?,
+    val watchUrl: String
+)
+
+/**
+ * Clean extracted stream payload and rich metadata for a YouTube video.
+ */
+data class ExtractedStreamData(
+    val videoId: String,
+    val watchUrl: String,
+    val title: String,
+    val uploaderName: String,
+    val uploaderAvatarUrl: String?,
+    val uploaderSubscriberCount: Long,
+    val viewCount: Long,
+    val uploadDateText: String,
+    val description: String,
+    val durationSeconds: Long,
+    val isLiveStream: Boolean,
+    val hlsUrl: String?,
+    val qualityOptions: List<VideoQualityOption>,
+    val defaultOption: VideoQualityOption?,
+    val muxedFallbackOption: VideoQualityOption?,
+    val relatedVideos: List<RelatedVideoItem>
+)
+
+/**
+ * Represents the lifecycle of stream extraction for UI and player observation.
+ */
+sealed interface StreamExtractionState {
+    data object Idle : StreamExtractionState
+    data class Loading(val videoId: String, val watchUrl: String) : StreamExtractionState
+    data class Success(val data: ExtractedStreamData) : StreamExtractionState
+    data class Error(
+        val videoId: String,
+        val watchUrl: String,
+        val message: String,
+        val isCaptchaOrBlocked: Boolean = false,
+        val cause: Throwable? = null
+    ) : StreamExtractionState
+}
+
+/**
+ * Extracts clean video and audio streams from YouTube using NewPipeExtractor on [Dispatchers.IO].
+ *
+ * Prioritizes hardware-friendly H.264/AVC (`<= 1080p`) and VP9 (`1440p/4K`) `videoOnlyStreams`
+ * paired with the best original-track `audioStream`, while keeping muxed `videoStreams` as fallback.
+ */
+class StreamRepository(
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) {
+    private val _extractionState = MutableStateFlow<StreamExtractionState>(StreamExtractionState.Idle)
+    val extractionState: StateFlow<StreamExtractionState> = _extractionState.asStateFlow()
+
+    private val latestRequestToken = AtomicLong(0L)
+
+    suspend fun loadStreams(videoIdOrUrl: String): StreamExtractionState {
+        val videoId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
+        val watchUrl = buildWatchUrl(videoIdOrUrl, videoId)
+        val requestToken = latestRequestToken.incrementAndGet()
+
+        _extractionState.value = StreamExtractionState.Loading(
+            videoId = videoId,
+            watchUrl = watchUrl
+        )
+
+        val result = extractStreams(videoIdOrUrl)
+        val nextState = result.fold(
+            onSuccess = { StreamExtractionState.Success(it) },
+            onFailure = { error ->
+                StreamExtractionState.Error(
+                    videoId = videoId,
+                    watchUrl = watchUrl,
+                    message = mapErrorMessage(error),
+                    isCaptchaOrBlocked = error is ReCaptchaException,
+                    cause = error
+                )
+            }
+        )
+
+        if (latestRequestToken.get() == requestToken) {
+            _extractionState.value = nextState
+        }
+        return nextState
+    }
+
+    suspend fun extractStreams(videoIdOrUrl: String): Result<ExtractedStreamData> =
+        withContext(ioDispatcher) {
+            val parsedId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
+            val watchUrl = buildWatchUrl(videoIdOrUrl, parsedId)
+
+            try {
+                val streamInfo = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
+                val data = buildExtractedStreamData(
+                    fallbackVideoId = parsedId,
+                    watchUrl = watchUrl,
+                    info = streamInfo
+                )
+
+                val hasPlayableSource = data.qualityOptions.isNotEmpty() ||
+                    !data.hlsUrl.isNullOrBlank()
+                if (!hasPlayableSource) {
+                    Result.failure(
+                        IllegalStateException("Không tìm thấy luồng phát khả dụng cho video này.")
+                    )
+                } else {
+                    Result.success(data)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+
+    fun reset() {
+        latestRequestToken.incrementAndGet()
+        _extractionState.value = StreamExtractionState.Idle
+    }
+
+    private fun buildExtractedStreamData(
+        fallbackVideoId: String,
+        watchUrl: String,
+        info: StreamInfo
+    ): ExtractedStreamData {
+        val streamType = info.streamType
+        val isLive = streamType == StreamType.LIVE_STREAM ||
+            streamType == StreamType.AUDIO_LIVE_STREAM
+
+        val progressiveAudioStreams = info.audioStreams
+            .asSequence()
+            .filter { it.isUrl && it.content.isNotBlank() }
+            .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+            .toList()
+
+        val videoOnlyOptions = if (progressiveAudioStreams.isNotEmpty()) {
+            buildVideoOnlyOptions(
+                videoOnlyStreams = info.videoOnlyStreams,
+                audioStreams = progressiveAudioStreams
+            )
+        } else {
+            emptyList()
+        }
+
+        val muxedOptions = buildMuxedOptions(info.videoStreams)
+        val muxedFallback = muxedOptions.firstOrNull()
+
+        val combinedOptions = if (videoOnlyOptions.isNotEmpty()) {
+            val existingHeights = videoOnlyOptions.map { it.height }.toSet()
+            val extraMuxed = muxedOptions.filter { it.height !in existingHeights }
+            (videoOnlyOptions + extraMuxed)
+                .sortedWith(
+                    compareByDescending<VideoQualityOption> { it.height }
+                        .thenByDescending { it.fps }
+                        .thenByDescending { it.isVideoOnly }
+                        .thenByDescending { it.bitrate }
+                )
+        } else {
+            muxedOptions
+        }
+
+        val defaultOption = selectDefaultOption(
+            videoOnlyOptions = videoOnlyOptions,
+            muxedOptions = muxedOptions
+        )
+
+        val hlsUrl = info.hlsUrl.takeIf { !it.isNullOrBlank() }
+        val resolvedVideoId = info.id.takeIf { !it.isNullOrBlank() } ?: fallbackVideoId
+
+        return ExtractedStreamData(
+            videoId = resolvedVideoId,
+            watchUrl = info.url.takeIf { !it.isNullOrBlank() } ?: watchUrl,
+            title = info.name.orEmpty().ifBlank { "Video YouTube" },
+            uploaderName = info.uploaderName.orEmpty(),
+            uploaderAvatarUrl = pickBestImageUrl(info.uploaderAvatars),
+            uploaderSubscriberCount = info.uploaderSubscriberCount,
+            viewCount = info.viewCount,
+            uploadDateText = resolveUploadDateText(info),
+            description = resolveDescriptionText(info.description),
+            durationSeconds = info.duration.coerceAtLeast(0L),
+            isLiveStream = isLive,
+            hlsUrl = hlsUrl,
+            qualityOptions = combinedOptions,
+            defaultOption = defaultOption,
+            muxedFallbackOption = muxedFallback,
+            relatedVideos = extractRelatedVideos(info, resolvedVideoId)
+        )
+    }
+
+    private fun buildVideoOnlyOptions(
+        videoOnlyStreams: List<VideoStream>,
+        audioStreams: List<AudioStream>
+    ): List<VideoQualityOption> {
+        val validStreams = videoOnlyStreams
+            .asSequence()
+            .filter { it.isUrl && it.content.isNotBlank() }
+            .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+            .toList()
+
+        if (validStreams.isEmpty()) return emptyList()
+
+        return validStreams
+            .groupBy { stream -> resolveHeight(stream) to stream.fps }
+            .mapNotNull { (key, candidates) ->
+                val (height, fps) = key
+                if (height <= 0) return@mapNotNull null
+
+                val chosenVideo = candidates.maxWithOrNull(
+                    compareBy<VideoStream> { codecPreferenceScore(it, height) }
+                        .thenBy { it.bitrate }
+                ) ?: return@mapNotNull null
+
+                val pairedAudio = pickBestAudioFor(chosenVideo.format, audioStreams)
+                    ?: return@mapNotNull null
+
+                val resolutionText = chosenVideo.getResolution().orEmpty().ifBlank { "${height}p" }
+                VideoQualityOption(
+                    id = "vo_${height}_${fps}_${chosenVideo.itag}",
+                    label = formatQualityLabel(
+                        height = height,
+                        fps = fps,
+                        resolution = resolutionText,
+                        isVideoOnly = true
+                    ),
+                    resolution = resolutionText,
+                    height = height,
+                    fps = fps,
+                    bitrate = chosenVideo.bitrate,
+                    codec = chosenVideo.codec,
+                    videoUrl = chosenVideo.content,
+                    audioUrl = pairedAudio.content,
+                    isVideoOnly = true,
+                    videoMimeType = chosenVideo.format?.mimeType,
+                    audioMimeType = pairedAudio.format?.mimeType
+                )
+            }
+            .sortedWith(
+                compareByDescending<VideoQualityOption> { it.height }
+                    .thenByDescending { it.fps }
+                    .thenByDescending { it.bitrate }
+            )
+    }
+
+    private fun buildMuxedOptions(videoStreams: List<VideoStream>): List<VideoQualityOption> {
+        return videoStreams
+            .asSequence()
+            .filter { it.isUrl && it.content.isNotBlank() }
+            .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+            .groupBy { stream -> resolveHeight(stream) to stream.fps }
+            .mapNotNull { (key, candidates) ->
+                val (height, fps) = key
+                val chosen = candidates.maxWithOrNull(
+                    compareBy<VideoStream> { codecPreferenceScore(it, height) }
+                        .thenBy { it.bitrate }
+                ) ?: return@mapNotNull null
+
+                val resolutionText = chosen.getResolution().orEmpty().ifBlank {
+                    if (height > 0) "${height}p" else "Mặc định"
+                }
+
+                VideoQualityOption(
+                    id = "mux_${height}_${fps}_${chosen.itag}",
+                    label = formatQualityLabel(
+                        height = height,
+                        fps = fps,
+                        resolution = resolutionText,
+                        isVideoOnly = false
+                    ),
+                    resolution = resolutionText,
+                    height = height,
+                    fps = fps,
+                    bitrate = chosen.bitrate,
+                    codec = chosen.codec,
+                    videoUrl = chosen.content,
+                    audioUrl = null,
+                    isVideoOnly = false,
+                    videoMimeType = chosen.format?.mimeType,
+                    audioMimeType = null
+                )
+            }
+            .sortedWith(
+                compareByDescending<VideoQualityOption> { it.height }
+                    .thenByDescending { it.fps }
+                    .thenByDescending { it.bitrate }
+            )
+    }
+
+    private fun pickBestAudioFor(
+        videoFormat: MediaFormat?,
+        audioStreams: List<AudioStream>
+    ): AudioStream? {
+        if (audioStreams.isEmpty()) return null
+
+        val originalTracks = audioStreams.filter { it.audioTrackType == AudioTrackType.ORIGINAL }
+        val trackPool = when {
+            originalTracks.isNotEmpty() -> originalTracks
+            audioStreams.any { it.audioTrackType == null } ->
+                audioStreams.filter { it.audioTrackType == null }
+            else -> audioStreams
+        }
+
+        val preferredFormats = when (videoFormat) {
+            MediaFormat.MPEG_4 -> setOf(MediaFormat.M4A)
+            MediaFormat.WEBM -> setOf(MediaFormat.WEBMA_OPUS, MediaFormat.WEBMA, MediaFormat.OPUS)
+            else -> emptySet()
+        }
+
+        val containerMatched = trackPool.filter { it.format in preferredFormats }
+        val candidatePool = containerMatched.ifEmpty { trackPool }
+
+        return candidatePool.maxWithOrNull(
+            compareBy<AudioStream> { it.averageBitrate.coerceAtLeast(0) }
+                .thenBy { it.bitrate.coerceAtLeast(0) }
+        )
+    }
+
+    private fun selectDefaultOption(
+        videoOnlyOptions: List<VideoQualityOption>,
+        muxedOptions: List<VideoQualityOption>
+    ): VideoQualityOption? {
+        if (videoOnlyOptions.isNotEmpty()) {
+            return videoOnlyOptions.firstOrNull { it.height == 1080 }
+                ?: videoOnlyOptions.firstOrNull { it.height in 720..1080 }
+                ?: videoOnlyOptions.firstOrNull { it.height <= 1080 }
+                ?: videoOnlyOptions.firstOrNull()
+        }
+        return muxedOptions.firstOrNull()
+    }
+
+    /**
+     * Scores hardware decoding compatibility per resolution tier.
+     *
+     * Note: YouTube serves AV1 (`av01`) inside `MPEG_4` containers, so `av01` MUST be checked
+     * explicitly first to avoid software AV1 decoding stutter on mobile devices at 2x-8x speed.
+     */
+    private fun codecPreferenceScore(stream: VideoStream, height: Int): Int {
+        val codec = stream.codec.orEmpty().lowercase()
+        val format = stream.format
+
+        if (codec.startsWith("av01") || codec.contains("av1")) {
+            return 0
+        }
+
+        return if (height <= 1080) {
+            when {
+                format == MediaFormat.MPEG_4 && codec.startsWith("avc") -> 5
+                format == MediaFormat.WEBM && codec.startsWith("vp") -> 4
+                format == MediaFormat.MPEG_4 -> 3
+                else -> 1
+            }
+        } else {
+            when {
+                format == MediaFormat.WEBM && codec.startsWith("vp") -> 5
+                format == MediaFormat.MPEG_4 && codec.startsWith("avc") -> 4
+                format == MediaFormat.MPEG_4 -> 3
+                else -> 1
+            }
+        }
+    }
+
+    private fun resolveHeight(stream: VideoStream): Int {
+        if (stream.height > 0) return stream.height
+        val match = RESOLUTION_DIGITS_REGEX.find(stream.getResolution().orEmpty())
+        return match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+    }
+
+    private fun formatQualityLabel(
+        height: Int,
+        fps: Int,
+        resolution: String,
+        isVideoOnly: Boolean
+    ): String {
+        val fpsSuffix = if (fps > 30) "$fps" else ""
+        val base = when {
+            height >= 2160 -> "4K (${height}p$fpsSuffix)"
+            height > 0 -> "${height}p$fpsSuffix"
+            else -> if (fps > 30) "$resolution ($fps fps)" else resolution
+        }
+        return if (isVideoOnly) base else "$base (Gộp sẵn)"
+    }
+
+    private fun extractRelatedVideos(
+        info: StreamInfo,
+        currentVideoId: String
+    ): List<RelatedVideoItem> {
+        return info.relatedItems
+            .asSequence()
+            .filterIsInstance<StreamInfoItem>()
+            .filter { !it.isShortFormContent }
+            .mapNotNull { item ->
+                val url = item.url.orEmpty()
+                val relatedId = extractVideoId(url) ?: return@mapNotNull null
+                if (relatedId == currentVideoId) return@mapNotNull null
+                val title = item.name.orEmpty().trim()
+                if (title.isEmpty()) return@mapNotNull null
+
+                RelatedVideoItem(
+                    videoId = relatedId,
+                    title = title,
+                    uploaderName = item.uploaderName.orEmpty().ifBlank { "YouTube" },
+                    durationSeconds = item.duration.coerceAtLeast(0L),
+                    viewCount = item.viewCount,
+                    thumbnailUrl = pickBestImageUrl(item.thumbnails)
+                        ?: "https://i.ytimg.com/vi/$relatedId/hqdefault.jpg",
+                    watchUrl = "https://www.youtube.com/watch?v=$relatedId"
+                )
+            }
+            .distinctBy { it.videoId }
+            .take(MAX_RELATED_VIDEOS)
+            .toList()
+    }
+
+    private fun pickBestImageUrl(images: List<Image>?): String? {
+        if (images.isNullOrEmpty()) return null
+        return images
+            .asSequence()
+            .filter { !it.url.isNullOrBlank() }
+            .sortedByDescending { it.width }
+            .firstOrNull()
+            ?.url
+    }
+
+    private fun resolveUploadDateText(info: StreamInfo): String {
+        val textual = info.textualUploadDate?.trim().orEmpty()
+        if (textual.isNotEmpty()) return textual
+        val offsetDate = info.uploadDate?.offsetDateTime()?.toLocalDate()
+        return offsetDate?.toString().orEmpty()
+    }
+
+    private fun resolveDescriptionText(description: Description?): String {
+        val raw = description?.content()?.trim().orEmpty()
+        if (raw.isEmpty()) return ""
+        return if (description?.type() == Description.Type.HTML) {
+            HtmlCompat.fromHtml(raw, HtmlCompat.FROM_HTML_MODE_COMPACT)
+                .toString()
+                .trim()
+        } else {
+            raw
+        }
+    }
+
+    private fun mapErrorMessage(error: Throwable): String = when (error) {
+        is ReCaptchaException ->
+            "YouTube tạm thời yêu cầu xác minh (HTTP 429). Hãy thử lại hoặc chuyển sang Chế độ dự phòng (WebView)."
+        is IOException ->
+            "Không thể kết nối tới YouTube để lấy luồng video. Kiểm tra mạng rồi thử lại."
+        is ExtractionException ->
+            "Không thể tách luồng phát từ video này (${error.message ?: "lỗi trích xuất"}). Bạn có thể dùng Chế độ dự phòng (WebView)."
+        else ->
+            error.message ?: "Đã xảy ra lỗi khi trích xuất luồng video."
+    }
+
+    companion object {
+        private const val MAX_RELATED_VIDEOS = 25
+        private val RESOLUTION_DIGITS_REGEX = Regex("(\\d+)p")
+        private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+
+        fun extractVideoId(videoIdOrUrl: String): String? {
+            val trimmed = videoIdOrUrl.trim()
+            if (trimmed.isEmpty()) return null
+            if (YOUTUBE_ID_REGEX.matches(trimmed)) return trimmed
+
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            extractQueryParam(uri.rawQuery, "v")?.takeIf { it.isNotBlank() }?.let { return it }
+
+            val host = uri.host.orEmpty().lowercase()
+            val segments = uri.path.orEmpty()
+                .split('/')
+                .filter { it.isNotBlank() }
+            return when {
+                host.endsWith("youtu.be") && segments.isNotEmpty() -> segments.first()
+                segments.size >= 2 && segments[0] in setOf("shorts", "live", "embed", "v") ->
+                    segments[1]
+                else -> null
+            }?.takeIf { it.isNotBlank() }
+        }
+
+        private fun extractQueryParam(rawQuery: String?, key: String): String? {
+            if (rawQuery.isNullOrBlank()) return null
+            return rawQuery.split('&')
+                .asSequence()
+                .mapNotNull { pair ->
+                    val idx = pair.indexOf('=')
+                    if (idx <= 0) return@mapNotNull null
+                    val paramKey = URLDecoder.decode(pair.substring(0, idx), Charsets.UTF_8.name())
+                    if (paramKey == key) {
+                        URLDecoder.decode(pair.substring(idx + 1), Charsets.UTF_8.name())
+                    } else {
+                        null
+                    }
+                }
+                .firstOrNull()
+        }
+
+        private fun buildWatchUrl(rawInput: String, extractedId: String): String {
+            val trimmed = rawInput.trim()
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                return if (extractedId.isNotBlank() && YOUTUBE_ID_REGEX.matches(extractedId)) {
+                    "https://www.youtube.com/watch?v=$extractedId"
+                } else {
+                    trimmed
+                }
+            }
+            return "https://www.youtube.com/watch?v=$extractedId"
+        }
+    }
+}
