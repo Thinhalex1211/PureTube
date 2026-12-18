@@ -13,7 +13,9 @@ import org.json.JSONObject
  */
 class VideoClickBridge(
     private val onVideoSelected: (videoId: String, watchUrl: String) -> Unit,
-    private val onBottomBarHeightChanged: (heightCssPx: Int) -> Unit = {}
+    private val onBottomBarHeightChanged: (heightCssPx: Int) -> Unit = {},
+    private val onWebScrollChanged: (atTop: Boolean, isScrolledDown: Boolean) -> Unit = { _, _ -> },
+    private val onHorizontalTouchChanged: (Boolean) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -63,6 +65,28 @@ class VideoClickBridge(
         val sanitized = heightCssPx.coerceIn(0, 120)
         mainHandler.post {
             onBottomBarHeightChanged.invoke(sanitized)
+        }
+    }
+
+    /**
+     * Reports whether the active web document/container is at the top (`<= 2px`) and whether the
+     * user has scrolled down far enough (`> 150px`) for Back-to-Top behavior.
+     */
+    @JavascriptInterface
+    fun onWebScrollChanged(atTop: Boolean, isScrolledDown: Boolean) {
+        mainHandler.post {
+            onWebScrollChanged.invoke(atTop, isScrolledDown)
+        }
+    }
+
+    /**
+     * Marks whether the current touch began inside a horizontal strip (chips, carousels, tabs)
+     * so pull-to-refresh will not hijack horizontal drags.
+     */
+    @JavascriptInterface
+    fun onHorizontalTouchChanged(active: Boolean) {
+        mainHandler.post {
+            onHorizontalTouchChanged.invoke(active)
         }
     }
 
@@ -161,6 +185,82 @@ class VideoClickBridge(
                         return bar || null;
                     }
 
+                    function getMaxVisibleScrollTop() {
+                        var maxTop = Math.max(
+                            window.scrollY || window.pageYOffset || 0,
+                            (document.scrollingElement && document.scrollingElement.scrollTop) || 0,
+                            (document.documentElement && document.documentElement.scrollTop) || 0,
+                            (document.body && document.body.scrollTop) || 0
+                        );
+                        var lastTarget = window.__puretubeLastScrollTarget;
+                        if (lastTarget && lastTarget.isConnected && !lastTarget.closest('[hidden]')) {
+                            var targetTop = lastTarget.scrollTop || 0;
+                            if (targetTop > maxTop) {
+                                maxTop = targetTop;
+                            }
+                        }
+                        var containers = document.querySelectorAll('ytm-app, ytm-browse, ytm-search, [role="main"]');
+                        for (var i = 0; i < containers.length; i++) {
+                            var el = containers[i];
+                            if (!el || el.clientHeight <= 0 || el.closest('[hidden]')) continue;
+                            if ((el.scrollTop || 0) > maxTop) {
+                                maxTop = el.scrollTop || 0;
+                            }
+                        }
+                        return maxTop;
+                    }
+
+                    function emitScrollStateNow() {
+                        var top = getMaxVisibleScrollTop();
+                        var atTop = top <= 2;
+                        var isScrolledDown = top > 150;
+                        if (window.__puretubeLastAtTop !== atTop || window.__puretubeLastScrolledDown !== isScrolledDown) {
+                            window.__puretubeLastAtTop = atTop;
+                            window.__puretubeLastScrolledDown = isScrolledDown;
+                            if (window.PureTubeBridge && window.PureTubeBridge.onWebScrollChanged) {
+                                window.PureTubeBridge.onWebScrollChanged(atTop, isScrolledDown);
+                            }
+                        }
+                    }
+
+                    function scheduleScrollMeasure() {
+                        var now = Date.now();
+                        var lastRun = window.__puretubeLastScrollMeasureAt || 0;
+                        if (now - lastRun >= 80) {
+                            window.__puretubeLastScrollMeasureAt = now;
+                            emitScrollStateNow();
+                        }
+                        if (window.__puretubeScrollTrailingTimer) {
+                            clearTimeout(window.__puretubeScrollTrailingTimer);
+                        }
+                        window.__puretubeScrollTrailingTimer = setTimeout(function() {
+                            window.__puretubeLastScrollMeasureAt = Date.now();
+                            emitScrollStateNow();
+                        }, 90);
+                    }
+
+                    function isHorizontalScrollOrigin(startEl) {
+                        if (!startEl || !startEl.closest) return false;
+                        if (startEl.closest('ytm-feed-filter-chip-bar-renderer, ytm-chip-cloud-renderer, .chip-bar, [role="tablist"], iron-selector, ytm-reel-shelf-renderer')) {
+                            return true;
+                        }
+                        var node = startEl;
+                        var depth = 0;
+                        while (node && node !== document.body && node !== document.documentElement && depth < 6) {
+                            if (node.scrollWidth > node.clientWidth + 8) {
+                                try {
+                                    var ox = window.getComputedStyle(node).overflowX;
+                                    if (ox === 'auto' || ox === 'scroll') {
+                                        return true;
+                                    }
+                                } catch (e) {}
+                            }
+                            node = node.parentElement;
+                            depth++;
+                        }
+                        return false;
+                    }
+
                     function bindBottomBarObservers(barEl) {
                         if (!barEl) return;
                         if (typeof ResizeObserver !== 'undefined') {
@@ -225,23 +325,61 @@ class VideoClickBridge(
                                     }
                                 }
                             }
-                            setTimeout(function() { bindBottomBarObservers(measureBottomBar()); }, 60);
+                            setTimeout(function() {
+                                bindBottomBarObservers(measureBottomBar());
+                                emitScrollStateNow();
+                            }, 60);
                             return res;
                         };
 
                         var origReplaceState = history.replaceState;
                         history.replaceState = function() {
                             var res = origReplaceState.apply(history, arguments);
-                            setTimeout(function() { bindBottomBarObservers(measureBottomBar()); }, 60);
+                            setTimeout(function() {
+                                bindBottomBarObservers(measureBottomBar());
+                                emitScrollStateNow();
+                            }, 60);
                             return res;
                         };
 
                         window.addEventListener('popstate', function() {
-                            setTimeout(function() { bindBottomBarObservers(measureBottomBar()); }, 60);
+                            setTimeout(function() {
+                                bindBottomBarObservers(measureBottomBar());
+                                emitScrollStateNow();
+                            }, 60);
                         });
                         window.addEventListener('resize', function() {
                             measureBottomBar();
+                            emitScrollStateNow();
                         });
+
+                        document.addEventListener('scroll', function(event) {
+                            var target = event && event.target;
+                            if (target && target !== document && target !== window && typeof target.scrollTop === 'number') {
+                                window.__puretubeLastScrollTarget = target;
+                            }
+                            scheduleScrollMeasure();
+                        }, { capture: true, passive: true });
+
+                        document.addEventListener('touchstart', function(event) {
+                            var active = isHorizontalScrollOrigin(event.target);
+                            window.__puretubeHorizontalTouch = active;
+                            if (active && window.PureTubeBridge && window.PureTubeBridge.onHorizontalTouchChanged) {
+                                window.PureTubeBridge.onHorizontalTouchChanged(true);
+                            }
+                        }, { capture: true, passive: true });
+
+                        function clearHorizontalTouch(event) {
+                            if (event && event.touches && event.touches.length > 0) return;
+                            if (window.__puretubeHorizontalTouch) {
+                                window.__puretubeHorizontalTouch = false;
+                                if (window.PureTubeBridge && window.PureTubeBridge.onHorizontalTouchChanged) {
+                                    window.PureTubeBridge.onHorizontalTouchChanged(false);
+                                }
+                            }
+                        }
+                        document.addEventListener('touchend', clearHorizontalTouch, { capture: true, passive: true });
+                        document.addEventListener('touchcancel', clearHorizontalTouch, { capture: true, passive: true });
 
                         if (typeof MutationObserver !== 'undefined' && document.documentElement) {
                             var domBarObs = new MutationObserver(function() {
@@ -261,6 +399,7 @@ class VideoClickBridge(
                     }
 
                     bindBottomBarObservers(measureBottomBar());
+                    emitScrollStateNow();
                 })();
             """.trimIndent()
         }

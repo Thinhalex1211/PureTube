@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
@@ -167,6 +168,7 @@ fun NativePlayerScreen(
     onExpandFromMini: () -> Unit,
     onClosePlayer: () -> Unit,
     onEnterPip: () -> Unit,
+    onEnterBackgroundAudioMode: () -> Unit,
     onToggleOrientation: () -> Unit,
     onOpenWebViewFallback: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -330,6 +332,10 @@ fun NativePlayerScreen(
             controlsVisible = false
             onEnterPip()
         },
+        onEnterBackgroundAudioMode = {
+            controlsVisible = false
+            onEnterBackgroundAudioMode()
+        },
         onToggleOrientation = {
             interactionTick++
             onToggleOrientation()
@@ -455,6 +461,7 @@ fun NativePlayerContent(
     onOpenSettingsSheet: () -> Unit,
     onOpenCommentsSheet: () -> Unit,
     onEnterPip: () -> Unit,
+    onEnterBackgroundAudioMode: () -> Unit,
     onToggleOrientation: () -> Unit,
     onRetry: () -> Unit,
     onOpenWebViewFallback: () -> Unit,
@@ -836,6 +843,7 @@ fun NativePlayerContent(
                     onOpenSpeedSheet = onOpenSpeedSheet,
                     onOpenSettingsSheet = onOpenSettingsSheet,
                     onEnterPip = onEnterPip,
+                    onEnterBackgroundAudioMode = onEnterBackgroundAudioMode,
                     onToggleOrientation = onToggleOrientation
                 )
             }
@@ -875,6 +883,7 @@ private fun YouTubeControlsOverlay(
     onOpenSpeedSheet: () -> Unit,
     onOpenSettingsSheet: () -> Unit,
     onEnterPip: () -> Unit,
+    onEnterBackgroundAudioMode: () -> Unit,
     onToggleOrientation: () -> Unit
 ) {
     val overlayModifier = if (isFullscreen) {
@@ -941,6 +950,18 @@ private fun YouTubeControlsOverlay(
                 }
             } else {
                 Spacer(modifier = Modifier.weight(1f))
+            }
+
+            IconButton(
+                onClick = onEnterBackgroundAudioMode,
+                modifier = Modifier.size(44.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Headphones,
+                    contentDescription = "Nghe âm thanh nền",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
             }
 
             // Transparent compact 1x-8x speed button

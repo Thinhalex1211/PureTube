@@ -77,6 +77,7 @@ data class ExtractedStreamData(
     val uploaderName: String,
     val uploaderAvatarUrl: String?,
     val uploaderSubscriberCount: Long,
+    val thumbnailUrl: String?,
     val viewCount: Long,
     val uploadDateText: String,
     val description: String,
@@ -232,6 +233,12 @@ class StreamRepository(
 
         val hlsUrl = info.hlsUrl.takeIf { !it.isNullOrBlank() }
         val resolvedVideoId = info.id.takeIf { !it.isNullOrBlank() } ?: fallbackVideoId
+        val videoThumbnailUrl = pickBestImageUrl(info.thumbnails)
+            ?: if (resolvedVideoId.isNotBlank()) {
+                "https://i.ytimg.com/vi/$resolvedVideoId/hqdefault.jpg"
+            } else {
+                null
+            }
 
         return ExtractedStreamData(
             videoId = resolvedVideoId,
@@ -240,6 +247,7 @@ class StreamRepository(
             uploaderName = info.uploaderName.orEmpty(),
             uploaderAvatarUrl = pickBestImageUrl(info.uploaderAvatars),
             uploaderSubscriberCount = info.uploaderSubscriberCount,
+            thumbnailUrl = videoThumbnailUrl,
             viewCount = info.viewCount,
             uploadDateText = resolveUploadDateText(info),
             description = resolveDescriptionText(info.description),

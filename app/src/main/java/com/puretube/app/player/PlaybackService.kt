@@ -4,6 +4,8 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.os.Bundle
 import androidx.annotation.OptIn
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -21,9 +23,14 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.MediaNotification
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.puretube.app.MainActivity
@@ -43,6 +50,9 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var streamingHttpClient: OkHttpClient? = null
+
+    @Volatile
+    private var isBackgroundAudioMode: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -110,24 +120,48 @@ class PlaybackService : MediaSessionService() {
             .setCallback(PureTubeSessionCallback())
             .build()
 
-        val notificationProvider = DefaultMediaNotificationProvider(this).apply {
+        val defaultProvider = DefaultMediaNotificationProvider(this).apply {
             setSmallIcon(R.drawable.ic_stat_puretube)
         }
-        setMediaNotificationProvider(notificationProvider)
+        setMediaNotificationProvider(
+            GatedMediaNotificationProvider(
+                delegate = defaultProvider,
+                isBackgroundAudioEnabled = { isBackgroundAudioMode }
+            )
+        )
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
         return mediaSession
     }
 
+    override fun onUpdateNotification(
+        session: MediaSession,
+        startInForegroundRequired: Boolean
+    ) {
+        if (!isBackgroundAudioMode) {
+            clearForegroundAndNotifications()
+            return
+        }
+        super.onUpdateNotification(session, /* startInForegroundRequired = */ true)
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
-        if (player == null || !player.playWhenReady || player.playbackState == Player.STATE_ENDED) {
+        if (!isBackgroundAudioMode ||
+            player == null ||
+            !player.playWhenReady ||
+            player.playbackState == Player.STATE_ENDED
+        ) {
+            isBackgroundAudioMode = false
+            clearForegroundAndNotifications()
             pauseAllPlayersAndStopSelf()
         }
     }
 
     override fun onDestroy() {
+        isBackgroundAudioMode = false
+        clearForegroundAndNotifications()
         mediaSession?.run {
             player.release()
             release()
@@ -139,7 +173,55 @@ class PlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
-    private class PureTubeSessionCallback : MediaSession.Callback {
+    private fun clearForegroundAndNotifications() {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        NotificationManagerCompat.from(this).cancelAll()
+    }
+
+    private inner class PureTubeSessionCallback : MediaSession.Callback {
+
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            val availableSessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                .buildUpon()
+                .add(COMMAND_SET_BACKGROUND_AUDIO_MODE)
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(availableSessionCommands)
+                .build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle
+        ): ListenableFuture<SessionResult> {
+            if (customCommand.customAction == ACTION_SET_BACKGROUND_AUDIO_MODE) {
+                val enabled = args.getBoolean(EXTRA_BACKGROUND_AUDIO_ENABLED, false)
+                isBackgroundAudioMode = enabled
+                if (enabled) {
+                    val player = session.player
+                    if (player.playbackState == Player.STATE_ENDED) {
+                        player.seekTo(0L)
+                    }
+                    player.playWhenReady = true
+                    if (player.playbackState == Player.STATE_READY ||
+                        player.playbackState == Player.STATE_BUFFERING
+                    ) {
+                        player.play()
+                    }
+                    onUpdateNotification(session, /* startInForegroundRequired = */ true)
+                } else {
+                    clearForegroundAndNotifications()
+                    triggerNotificationUpdate()
+                }
+                return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+            }
+            return super.onCustomCommand(session, controller, customCommand, args)
+        }
 
         override fun onAddMediaItems(
             mediaSession: MediaSession,
@@ -237,6 +319,37 @@ class PlaybackService : MediaSessionService() {
         override fun getSupportedTypes(): IntArray = delegate.supportedTypes
     }
 
+    private class GatedMediaNotificationProvider(
+        private val delegate: MediaNotification.Provider,
+        private val isBackgroundAudioEnabled: () -> Boolean
+    ) : MediaNotification.Provider {
+
+        override fun createNotification(
+            mediaSession: MediaSession,
+            customLayout: ImmutableList<CommandButton>,
+            actionFactory: MediaNotification.ActionFactory,
+            onNotificationChangedCallback: MediaNotification.Provider.Callback
+        ): MediaNotification {
+            val gatedCallback = MediaNotification.Provider.Callback { updatedNotification ->
+                if (isBackgroundAudioEnabled()) {
+                    onNotificationChangedCallback.onNotificationChanged(updatedNotification)
+                }
+            }
+            return delegate.createNotification(
+                mediaSession,
+                customLayout,
+                actionFactory,
+                gatedCallback
+            )
+        }
+
+        override fun handleCustomCommand(
+            session: MediaSession,
+            action: String,
+            extras: Bundle
+        ): Boolean = delegate.handleCustomCommand(session, action, extras)
+    }
+
     companion object {
         private const val MAX_IDLE_CONNECTIONS = 8
         private const val KEEP_ALIVE_MINUTES = 5L
@@ -249,6 +362,10 @@ class PlaybackService : MediaSessionService() {
         private const val BUFFER_FOR_PLAYBACK_MS = 1_500
         private const val BUFFER_FOR_REBUFFER_MS = 2_500
         private const val TARGET_BUFFER_BYTES = 64 * 1024 * 1024
+
+        const val ACTION_SET_BACKGROUND_AUDIO_MODE = "com.puretube.app.action.SET_BACKGROUND_AUDIO_MODE"
+        const val EXTRA_BACKGROUND_AUDIO_ENABLED = "puretube_background_audio_enabled"
+        val COMMAND_SET_BACKGROUND_AUDIO_MODE = SessionCommand(ACTION_SET_BACKGROUND_AUDIO_MODE, Bundle.EMPTY)
 
         const val EXTRA_VIDEO_URL = "puretube_video_url"
         const val EXTRA_AUDIO_URL = "puretube_audio_url"

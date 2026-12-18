@@ -1,11 +1,16 @@
 package com.puretube.app.ui.browser
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -14,6 +19,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +34,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,9 +46,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.PlayCircle
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -75,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -85,12 +90,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.selection.toggleable
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.puretube.app.BuildConfig
+import com.puretube.app.R
 import com.puretube.app.data.adblock.AdBlockFilter
 import com.puretube.app.data.adblock.CosmeticCss
 import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.data.updater.AppUpdateChecker
 import com.puretube.app.data.updater.UpdateCheckResult
+import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -104,12 +112,32 @@ class YouTubeWebViewController(
     private val onOpenNativePlayer: (videoId: String, watchUrl: String) -> Unit,
     private val onWebViewPlaybackActivated: () -> Unit = {}
 ) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var webView: WebView? = null
     private var latestHideShorts: Boolean = false
     private var latestIsMiniMode: Boolean = false
     private var latestDefaultWebViewPlayback: Boolean = false
     private var isNativePlayerActive: Boolean = false
     private var isWebViewPaused: Boolean = false
+
+    @Volatile
+    private var jsAtTop: Boolean = true
+
+    @Volatile
+    private var jsScrolledDown: Boolean = false
+
+    @Volatile
+    private var nativeScrollY: Int = 0
+
+    @Volatile
+    private var isHorizontalTouch: Boolean = false
+
+    @Volatile
+    private var webViewScrolledDownFlag: Boolean = false
+
+    private val refreshTimeoutRunnable = Runnable {
+        _isPullRefreshing.value = false
+    }
 
     private val _canGoBack = MutableStateFlow(false)
     val canGoBack: StateFlow<Boolean> = _canGoBack.asStateFlow()
@@ -119,6 +147,9 @@ class YouTubeWebViewController(
 
     private val _isLoading = MutableStateFlow(true)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+
+    private val _isPullRefreshing = MutableStateFlow(false)
+    val isPullRefreshing: StateFlow<Boolean> = _isPullRefreshing.asStateFlow()
 
     private val _loadingProgress = MutableStateFlow(0)
     val loadingProgress: StateFlow<Int> = _loadingProgress.asStateFlow()
@@ -139,11 +170,21 @@ class YouTubeWebViewController(
         },
         onBottomBarHeightChanged = { heightDp ->
             _bottomBarHeightDp.value = heightDp
+        },
+        onWebScrollChanged = { atTop, scrolledDown ->
+            jsAtTop = atTop
+            jsScrolledDown = scrolledDown
+            updateCombinedScrollState()
+        },
+        onHorizontalTouchChanged = { active ->
+            isHorizontalTouch = active
         }
     )
 
     internal fun attachWebView(instance: WebView) {
         webView = instance
+        nativeScrollY = instance.scrollY
+        updateCombinedScrollState()
         syncNavigationState(instance)
     }
 
@@ -151,6 +192,96 @@ class YouTubeWebViewController(
         if (webView === instance) {
             webView = null
         }
+    }
+
+    internal fun onNativeWebViewScrollChanged(scrollY: Int) {
+        nativeScrollY = scrollY
+        updateCombinedScrollState()
+    }
+
+    private fun updateCombinedScrollState() {
+        webViewScrolledDownFlag = jsScrolledDown || nativeScrollY > BACK_TO_TOP_THRESHOLD_PX
+    }
+
+    fun isWebViewScrolledDown(): Boolean = webViewScrolledDownFlag
+
+    fun isPageAtTopForRefresh(): Boolean =
+        nativeScrollY <= TOP_SLOP_PX && jsAtTop && !isHorizontalTouch
+
+    internal fun clearHorizontalTouch() {
+        isHorizontalTouch = false
+    }
+
+    fun startPullToRefresh(): Boolean {
+        val wv = webView ?: run {
+            _isPullRefreshing.value = false
+            return false
+        }
+        mainHandler.removeCallbacks(refreshTimeoutRunnable)
+        _isPullRefreshing.value = true
+        mainHandler.postDelayed(refreshTimeoutRunnable, PULL_REFRESH_TIMEOUT_MS)
+        wv.reload()
+        return true
+    }
+
+    private fun finishPullToRefresh() {
+        mainHandler.removeCallbacks(refreshTimeoutRunnable)
+        _isPullRefreshing.value = false
+    }
+
+    fun scrollToTopSmooth() {
+        val wv = webView ?: return
+        jsAtTop = true
+        jsScrolledDown = false
+        nativeScrollY = 0
+        webViewScrolledDownFlag = false
+        if (wv.scrollY > 0) {
+            wv.scrollTo(wv.scrollX, 0)
+        }
+        wv.evaluateJavascript(
+            """
+            (function() {
+                try {
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                } catch (e) {
+                    window.scrollTo(0, 0);
+                }
+                var roots = [document.scrollingElement, document.documentElement, document.body];
+                for (var i = 0; i < roots.length; i++) {
+                    var r = roots[i];
+                    if (r && r.scrollTop > 0) {
+                        try {
+                            r.scrollTo({ top: 0, behavior: 'smooth' });
+                        } catch (e) {
+                            r.scrollTop = 0;
+                        }
+                    }
+                }
+                var containers = document.querySelectorAll('ytm-app, ytm-browse, ytm-search, [role="main"]');
+                for (var j = 0; j < containers.length; j++) {
+                    var c = containers[j];
+                    if (c && !c.closest('[hidden]') && c.scrollTop > 0) {
+                        try {
+                            c.scrollTo({ top: 0, behavior: 'smooth' });
+                        } catch (e) {
+                            c.scrollTop = 0;
+                        }
+                    }
+                }
+                var last = window.__puretubeLastScrollTarget;
+                if (last && last.isConnected && last.scrollTop > 0) {
+                    try {
+                        last.scrollTo({ top: 0, behavior: 'smooth' });
+                    } catch (e) {
+                        last.scrollTop = 0;
+                    }
+                }
+                window.__puretubeLastAtTop = true;
+                window.__puretubeLastScrolledDown = false;
+            })();
+            """.trimIndent(),
+            null
+        )
     }
 
     fun goBack(): Boolean {
@@ -166,10 +297,6 @@ class YouTubeWebViewController(
     fun goHome() {
         clearFallbackMode()
         webView?.loadUrl(HOME_URL)
-    }
-
-    fun reload() {
-        webView?.reload()
     }
 
     /**
@@ -287,6 +414,7 @@ class YouTubeWebViewController(
     }
 
     fun destroy() {
+        mainHandler.removeCallbacks(refreshTimeoutRunnable)
         CookieManager.getInstance().flush()
         webView?.let { wv ->
             wv.stopLoading()
@@ -298,6 +426,11 @@ class YouTubeWebViewController(
 
     internal fun onPageStarted(view: WebView, url: String?) {
         _isLoading.value = true
+        jsAtTop = true
+        jsScrolledDown = false
+        nativeScrollY = view.scrollY
+        isHorizontalTouch = false
+        updateCombinedScrollState()
         if (!url.isNullOrBlank()) {
             _currentUrl.value = url
             val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -310,12 +443,14 @@ class YouTubeWebViewController(
 
     internal fun onPageCommitVisible(view: WebView) {
         _isFirstFrameReady.value = true
+        finishPullToRefresh()
         injectScripts(view)
     }
 
     internal fun onPageFinished(view: WebView, url: String?) {
         _isLoading.value = false
         _isFirstFrameReady.value = true
+        finishPullToRefresh()
         if (!url.isNullOrBlank()) {
             _currentUrl.value = url
         }
@@ -354,6 +489,7 @@ class YouTubeWebViewController(
         _loadingProgress.value = progress.coerceIn(0, 100)
         if (progress >= 100) {
             _isLoading.value = false
+            finishPullToRefresh()
         }
     }
 
@@ -375,6 +511,53 @@ class YouTubeWebViewController(
     companion object {
         const val HOME_URL = "https://m.youtube.com"
         private const val DEFAULT_BOTTOM_BAR_DP = 48
+        private const val TOP_SLOP_PX = 2
+        private const val BACK_TO_TOP_THRESHOLD_PX = 150
+        private const val PULL_REFRESH_TIMEOUT_MS = 6_000L
+    }
+}
+
+private class PureTubeSwipeRefreshLayout(
+    context: Context,
+    val webView: WebView
+) : SwipeRefreshLayout(context) {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var startX = 0f
+    private var startY = 0f
+    private var declinedForHorizontal = false
+    var isObscured: Boolean = false
+    var onTouchEnded: (() -> Unit)? = null
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val handled = super.dispatchTouchEvent(ev)
+        if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+            declinedForHorizontal = false
+            onTouchEnded?.invoke()
+        }
+        return handled
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                startX = ev.x
+                startY = ev.y
+                declinedForHorizontal = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (declinedForHorizontal) return false
+                val dx = abs(ev.x - startX)
+                val dy = abs(ev.y - startY)
+                if (dx > touchSlop && dx > dy) {
+                    declinedForHorizontal = true
+                    return false
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                declinedForHorizontal = false
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
     }
 }
 
@@ -396,6 +579,7 @@ fun YouTubeBrowserScreen(
     modifier: Modifier = Modifier
 ) {
     val isLoading by controller.isLoading.collectAsStateWithLifecycle()
+    val isPullRefreshing by controller.isPullRefreshing.collectAsStateWithLifecycle()
     val loadingProgress by controller.loadingProgress.collectAsStateWithLifecycle()
     val fallbackVideoId by controller.fallbackVideoId.collectAsStateWithLifecycle()
 
@@ -422,12 +606,10 @@ fun YouTubeBrowserScreen(
             BrowserTopBar(
                 isFallbackMode = fallbackVideoId != null,
                 isDefaultWebViewMode = defaultWebViewPlayback,
-                onGoHome = controller::goHome,
-                onReload = controller::reload,
                 onOpenSettings = { showSettingsSheet = true }
             )
 
-            if (isLoading && loadingProgress in 1..99) {
+            if (isLoading && !isPullRefreshing && loadingProgress in 1..99) {
                 LinearProgressIndicator(
                     progress = { loadingProgress / 100f },
                     color = BrowserAccentRed,
@@ -453,7 +635,7 @@ fun YouTubeBrowserScreen(
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(
                 factory = { context ->
-                    WebView(context).apply {
+                    val wv = WebView(context).apply {
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
@@ -465,16 +647,43 @@ fun YouTubeBrowserScreen(
                         controller.attachWebView(this)
                         loadUrl(YouTubeWebViewController.HOME_URL)
                     }
+                    PureTubeSwipeRefreshLayout(context, wv).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        setColorSchemeColors(
+                            AndroidColor.parseColor("#FF2A4B"),
+                            AndroidColor.parseColor("#7C3AED")
+                        )
+                        setProgressBackgroundColorSchemeColor(AndroidColor.parseColor("#1D1B27"))
+                        onTouchEnded = { controller.clearHorizontalTouch() }
+                        setOnChildScrollUpCallback { _, _ ->
+                            isObscured || !controller.isPageAtTopForRefresh()
+                        }
+                        setOnRefreshListener {
+                            if (!controller.startPullToRefresh()) {
+                                isRefreshing = false
+                            }
+                        }
+                        addView(wv)
+                    }
                 },
-                update = { wv ->
+                update = { swipeLayout ->
+                    swipeLayout.isObscured = isObscuredByPlayer
+                    swipeLayout.isEnabled = !isObscuredByPlayer
+                    if (swipeLayout.isRefreshing != isPullRefreshing) {
+                        swipeLayout.isRefreshing = isPullRefreshing
+                    }
+                    val wv = swipeLayout.webView
                     controller.attachWebView(wv)
                     val targetVisibility = if (isObscuredByPlayer) View.GONE else View.VISIBLE
                     if (wv.visibility != targetVisibility) {
                         wv.visibility = targetVisibility
                     }
                 },
-                onRelease = { wv ->
-                    controller.detachWebView(wv)
+                onRelease = { swipeLayout ->
+                    controller.detachWebView(swipeLayout.webView)
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -516,6 +725,9 @@ private fun configureYouTubeWebView(
     }
 
     webView.addJavascriptInterface(controller.bridge, VideoClickBridge.BRIDGE_NAME)
+    webView.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+        controller.onNativeWebViewScrollChanged(scrollY)
+    }
 
     webView.webChromeClient = object : WebChromeClient() {
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -601,8 +813,6 @@ private fun configureYouTubeWebView(
 private fun BrowserTopBar(
     isFallbackMode: Boolean,
     isDefaultWebViewMode: Boolean,
-    onGoHome: () -> Unit,
-    onReload: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Surface(
@@ -618,12 +828,16 @@ private fun BrowserTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.PlayCircle,
-                contentDescription = null,
-                tint = BrowserAccentRed,
-                modifier = Modifier.size(24.dp)
-            )
+            Box(
+                modifier = Modifier.size(28.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_puretube_prism_logo),
+                    contentDescription = null,
+                    modifier = Modifier.requiredSize(50.dp)
+                )
+            }
             Text(
                 text = "PureTube",
                 style = MaterialTheme.typography.titleMedium,
@@ -646,26 +860,6 @@ private fun BrowserTopBar(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            IconButton(
-                onClick = onGoHome,
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Home,
-                    contentDescription = "Trang chủ YouTube",
-                    tint = Color.White
-                )
-            }
-            IconButton(
-                onClick = onReload,
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "Tải lại trang",
-                    tint = Color.White
-                )
-            }
             IconButton(
                 onClick = onOpenSettings,
                 modifier = Modifier.size(48.dp)

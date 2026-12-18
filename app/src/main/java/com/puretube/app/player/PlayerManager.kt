@@ -98,6 +98,9 @@ class PlayerManager(
     private val _player = MutableStateFlow<Player?>(null)
     val player: StateFlow<Player?> = _player.asStateFlow()
 
+    private val _isBackgroundAudioMode = MutableStateFlow(false)
+    val isBackgroundAudioMode: StateFlow<Boolean> = _isBackgroundAudioMode.asStateFlow()
+
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private var loadJob: Job? = null
@@ -205,6 +208,7 @@ class PlayerManager(
                         mediaController = controller
                         controller.addListener(playerListener)
                         _player.value = controller
+                        sendBackgroundAudioCommand(controller, _isBackgroundAudioMode.value, null)
                         syncSnapshotFromController(controller)
                     }
                     .onFailure {
@@ -409,13 +413,72 @@ class PlayerManager(
         seekTo(current + SEEK_STEP_MS)
     }
 
+    fun setBackgroundAudioMode(
+        enabled: Boolean,
+        onApplied: (() -> Unit)? = null
+    ) {
+        _isBackgroundAudioMode.value = enabled
+        val controller = mediaController
+        if (controller == null) {
+            if (!enabled) {
+                onApplied?.invoke()
+            } else {
+                scope.launch {
+                    val awaited = awaitController()
+                    if (awaited != null) {
+                        sendBackgroundAudioCommand(awaited, true, onApplied)
+                    } else {
+                        _isBackgroundAudioMode.value = false
+                    }
+                }
+            }
+            return
+        }
+        sendBackgroundAudioCommand(controller, enabled, onApplied)
+    }
+
+    private fun sendBackgroundAudioCommand(
+        controller: MediaController,
+        enabled: Boolean,
+        onApplied: (() -> Unit)?
+    ) {
+        if (enabled) {
+            if (controller.playbackState == Player.STATE_ENDED) {
+                controller.seekTo(0L)
+            }
+            controller.playWhenReady = true
+            if (controller.playbackState == Player.STATE_READY ||
+                controller.playbackState == Player.STATE_BUFFERING
+            ) {
+                controller.play()
+            }
+        }
+        val args = Bundle().apply {
+            putBoolean(PlaybackService.EXTRA_BACKGROUND_AUDIO_ENABLED, enabled)
+        }
+        val future = controller.sendCustomCommand(
+            PlaybackService.COMMAND_SET_BACKGROUND_AUDIO_MODE,
+            args
+        )
+        if (onApplied != null) {
+            future.addListener(
+                { onApplied() },
+                ContextCompat.getMainExecutor(appContext)
+            )
+        }
+    }
+
     fun stopPlayback() {
         loadJob?.cancel()
         commentsDelayJob?.cancel()
         progressJob?.cancel()
         progressUpdatesEnabled = false
         currentStreamData = null
+        if (_isBackgroundAudioMode.value) {
+            _isBackgroundAudioMode.value = false
+        }
         mediaController?.run {
+            sendBackgroundAudioCommand(this, false, null)
             stop()
             clearMediaItems()
         }
@@ -485,6 +548,7 @@ class PlayerManager(
             uri = option.videoUrl,
             title = data.title,
             uploaderName = data.uploaderName,
+            thumbnailUrl = data.thumbnailUrl,
             extras = extras
         )
 
@@ -541,6 +605,7 @@ class PlayerManager(
             uri = hlsUrl,
             title = data.title,
             uploaderName = data.uploaderName,
+            thumbnailUrl = data.thumbnailUrl,
             extras = extras
         )
 
@@ -579,8 +644,10 @@ class PlayerManager(
         uri: String,
         title: String,
         uploaderName: String,
+        thumbnailUrl: String?,
         extras: Bundle
     ): MediaItem {
+        val artworkUri = thumbnailUrl?.takeIf { it.isNotBlank() }?.toUri()
         return MediaItem.Builder()
             .setMediaId(videoId)
             .setUri(uri)
@@ -588,6 +655,7 @@ class PlayerManager(
                 MediaMetadata.Builder()
                     .setTitle(title)
                     .setArtist(uploaderName)
+                    .setArtworkUri(artworkUri)
                     .setExtras(extras)
                     .build()
             )

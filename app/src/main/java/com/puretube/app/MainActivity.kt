@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
     private val playerMode = MutableStateFlow(PlayerDisplayMode.HIDDEN)
     private val isInPipMode = MutableStateFlow(false)
     private val isLandscape = MutableStateFlow(false)
+    private var skipAutoPipOnce: Boolean = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -160,6 +161,7 @@ class MainActivity : ComponentActivity() {
                                 onExpandFromMini = ::expandMiniPlayer,
                                 onClosePlayer = ::closeNativePlayer,
                                 onEnterPip = ::enterPictureInPicture,
+                                onEnterBackgroundAudioMode = ::enterBackgroundAudioMode,
                                 onToggleOrientation = ::togglePlayerOrientation,
                                 onOpenWebViewFallback = ::switchToWebViewFallback
                             )
@@ -180,6 +182,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        skipAutoPipOnce = false
+        if (playerManager.isBackgroundAudioMode.value) {
+            playerManager.setBackgroundAudioMode(false)
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -192,10 +202,25 @@ class MainActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        if (skipAutoPipOnce || playerManager.isBackgroundAudioMode.value) {
+            return
+        }
         val state = playerManager.uiState.value
         if (playerMode.value != PlayerDisplayMode.HIDDEN && (state.isPlaying || state.isBuffering)) {
             enterPictureInPicture()
         }
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations &&
+            !isInPictureInPictureMode &&
+            !isInPipMode.value &&
+            !playerManager.isBackgroundAudioMode.value &&
+            playerMode.value != PlayerDisplayMode.HIDDEN
+        ) {
+            playerManager.pause()
+        }
+        super.onStop()
     }
 
     override fun onPictureInPictureModeChanged(
@@ -289,10 +314,23 @@ class MainActivity : ComponentActivity() {
             minimizeToMiniPlayer()
             return
         }
+        if (webViewController.isWebViewScrolledDown()) {
+            webViewController.scrollToTopSmooth()
+            return
+        }
         if (webViewController.goBack()) {
             return
         }
         finish()
+    }
+
+    private fun enterBackgroundAudioMode() {
+        skipAutoPipOnce = true
+        playerManager.setBackgroundAudioMode(enabled = true) {
+            if (!isDestroyed && !isFinishing) {
+                moveTaskToBack(true)
+            }
+        }
     }
 
     private fun enterPictureInPicture() {
