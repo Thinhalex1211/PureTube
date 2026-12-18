@@ -84,15 +84,38 @@ object CosmeticCss {
         }
     """
 
+    private const val MINI_PLAYER_SCROLL_PADDING_CSS = """
+        ytm-browse,
+        ytm-search,
+        ytm-single-column-watch-next-results-renderer {
+            padding-bottom: 68px !important;
+        }
+        ytm-pivot-bar-renderer,
+        .pivot-bar-renderer {
+            padding-bottom: 0 !important;
+            margin-bottom: 0 !important;
+        }
+    """
+
     /**
      * Generates an idempotent JavaScript snippet that updates PureTube's cosmetic `<style>`
-     * element and synchronizes Shorts visibility cleanly even on older Android WebViews.
+     * element, synchronizes Shorts visibility, and toggles bottom scroll padding when
+     * the native MiniPlayer overlays the scrollable feed above `ytm-pivot-bar-renderer`.
      */
-    fun buildInjectionScript(hideShorts: Boolean): String {
-        val css = if (hideShorts) {
-            BASE_AD_AND_UPSELL_CSS + "\n" + SHORTS_HIDING_CSS
-        } else {
-            BASE_AD_AND_UPSELL_CSS
+    fun buildInjectionScript(
+        hideShorts: Boolean,
+        miniPlayerPadding: Boolean = false
+    ): String {
+        val css = buildString {
+            append(BASE_AD_AND_UPSELL_CSS)
+            if (hideShorts) {
+                append('\n')
+                append(SHORTS_HIDING_CSS)
+            }
+            if (miniPlayerPadding) {
+                append('\n')
+                append(MINI_PLAYER_SCROLL_PADDING_CSS)
+            }
         }
         val quotedCss = JSONObject.quote(css)
         val hideShortsLiteral = if (hideShorts) "true" else "false"

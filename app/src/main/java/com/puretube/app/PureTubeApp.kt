@@ -15,6 +15,9 @@ class PureTubeApp : Application() {
     val streamRepository: StreamRepository by lazy { StreamRepository() }
     val commentsRepository: CommentsRepository by lazy { CommentsRepository() }
 
+    @Volatile
+    var hasCompletedColdSplash: Boolean = false
+
     override fun onCreate() {
         super.onCreate()
         NewPipe.init(OkHttpDownloader())

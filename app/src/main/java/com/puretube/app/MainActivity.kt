@@ -15,20 +15,20 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -38,15 +38,15 @@ import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.player.PlayerManager
 import com.puretube.app.ui.browser.YouTubeBrowserScreen
 import com.puretube.app.ui.browser.YouTubeWebViewController
-import com.puretube.app.ui.player.MINI_PLAYER_TOTAL_HEIGHT
 import com.puretube.app.ui.player.NativePlayerScreen
 import com.puretube.app.ui.player.PlayerDisplayMode
+import com.puretube.app.ui.splash.PureTubeSplashOverlay
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
- * Single-activity host uniting PureTube's ad-filtered [YouTubeBrowserScreen]
- * and Media3 [NativePlayerScreen], managing `HIDDEN / EXPANDED / MINI` player states,
- * PiP, orientation, immersive mode, and smart Back navigation.
+ * Single-activity host uniting PureTube's ad-filtered [YouTubeBrowserScreen],
+ * Media3 [NativePlayerScreen] (`HIDDEN / EXPANDED / MINI` overlaid above YouTube's bottom bar),
+ * and seamless 2-layer launch splash screen, PiP, orientation, and smart Back navigation.
  */
 class MainActivity : ComponentActivity() {
 
@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
     ) { /* Playback proceeds regardless; permission only controls notification visibility */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
@@ -95,13 +96,23 @@ class MainActivity : ComponentActivity() {
             val landscape by isLandscape.collectAsStateWithLifecycle()
             val hideShorts by preferences.hideShorts.collectAsStateWithLifecycle()
             val defaultWebViewPlayback by preferences.defaultWebViewPlayback.collectAsStateWithLifecycle()
+            val bottomBarHeightCssPx by webViewController.bottomBarHeightDp.collectAsStateWithLifecycle()
+
+            var showColdSplash by rememberSaveable {
+                mutableStateOf(!app.hasCompletedColdSplash)
+            }
 
             val isExpandedActive = mode == PlayerDisplayMode.EXPANDED
-            val isMiniDocked = mode == PlayerDisplayMode.MINI && !pipMode
 
             LaunchedEffect(isExpandedActive, landscape, pipMode) {
                 updateSystemBarsVisibility(
                     immersive = isExpandedActive && landscape && !pipMode
+                )
+            }
+
+            LaunchedEffect(mode, pipMode) {
+                webViewController.syncMiniPlayerPadding(
+                    isMiniMode = mode == PlayerDisplayMode.MINI && !pipMode
                 )
             }
 
@@ -111,42 +122,28 @@ class MainActivity : ComponentActivity() {
 
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    primary = Color(0xFFFF3B30),
-                    background = Color(0xFF0F0F13),
+                    primary = Color(0xFFFF2442),
+                    background = Color(0xFF0F0F0F),
                     surface = Color(0xFF121216)
                 )
             ) {
                 Surface(
-                    color = Color(0xFF0F0F13),
+                    color = Color(0xFF0F0F0F),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            YouTubeBrowserScreen(
-                                controller = webViewController,
-                                hideShorts = hideShorts,
-                                defaultWebViewPlayback = defaultWebViewPlayback,
-                                isObscuredByPlayer = isExpandedActive || pipMode,
-                                hasMiniPlayerDocked = isMiniDocked,
-                                onToggleHideShorts = preferences::setHideShorts,
-                                onToggleDefaultWebViewPlayback = preferences::setDefaultWebViewPlayback,
-                                onReturnToNativePlayer = { videoId ->
-                                    openNativePlayer(videoId)
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                            )
-
-                            if (isMiniDocked) {
-                                Spacer(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .navigationBarsPadding()
-                                        .height(MINI_PLAYER_TOTAL_HEIGHT)
-                                )
-                            }
-                        }
+                        YouTubeBrowserScreen(
+                            controller = webViewController,
+                            hideShorts = hideShorts,
+                            defaultWebViewPlayback = defaultWebViewPlayback,
+                            isObscuredByPlayer = isExpandedActive || pipMode,
+                            onToggleHideShorts = preferences::setHideShorts,
+                            onToggleDefaultWebViewPlayback = preferences::setDefaultWebViewPlayback,
+                            onReturnToNativePlayer = { videoId ->
+                                openNativePlayer(videoId)
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
 
                         if (mode != PlayerDisplayMode.HIDDEN) {
                             NativePlayerScreen(
@@ -154,12 +151,23 @@ class MainActivity : ComponentActivity() {
                                 displayMode = mode,
                                 isInPipMode = pipMode,
                                 isLandscape = landscape,
+                                youtubeBottomBarHeightDp = bottomBarHeightCssPx.dp,
                                 onMinimizeToMini = ::minimizeToMiniPlayer,
                                 onExpandFromMini = ::expandMiniPlayer,
                                 onClosePlayer = ::closeNativePlayer,
                                 onEnterPip = ::enterPictureInPicture,
                                 onToggleOrientation = ::togglePlayerOrientation,
                                 onOpenWebViewFallback = ::switchToWebViewFallback
+                            )
+                        }
+
+                        if (showColdSplash && !app.hasCompletedColdSplash) {
+                            PureTubeSplashOverlay(
+                                isWebViewFirstFrameReady = webViewController.isFirstFrameReady,
+                                onSplashFinished = {
+                                    app.hasCompletedColdSplash = true
+                                    showColdSplash = false
+                                }
                             )
                         }
                     }

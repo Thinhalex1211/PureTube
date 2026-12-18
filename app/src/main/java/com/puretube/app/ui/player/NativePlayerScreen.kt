@@ -8,6 +8,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -107,6 +108,7 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -148,8 +150,6 @@ data class DoubleTapSeekFeedback(
     val token: Long
 )
 
-val MINI_PLAYER_TOTAL_HEIGHT = 66.dp
-
 /**
  * Stateful host composable connecting [PlayerManager] flows to [NativePlayerContent].
  */
@@ -159,6 +159,7 @@ fun NativePlayerScreen(
     displayMode: PlayerDisplayMode,
     isInPipMode: Boolean,
     isLandscape: Boolean,
+    youtubeBottomBarHeightDp: Dp,
     onMinimizeToMini: () -> Unit,
     onExpandFromMini: () -> Unit,
     onClosePlayer: () -> Unit,
@@ -284,6 +285,7 @@ fun NativePlayerScreen(
         displayMode = displayMode,
         isInPipMode = isInPipMode,
         isLandscape = isLandscape,
+        youtubeBottomBarHeightDp = youtubeBottomBarHeightDp,
         controlsVisible = controlsVisible,
         isScrubbing = isScrubbing,
         isDescriptionExpanded = isDescriptionExpanded,
@@ -431,6 +433,7 @@ fun NativePlayerContent(
     displayMode: PlayerDisplayMode,
     isInPipMode: Boolean,
     isLandscape: Boolean,
+    youtubeBottomBarHeightDp: Dp,
     controlsVisible: Boolean,
     isScrubbing: Boolean,
     isDescriptionExpanded: Boolean,
@@ -479,9 +482,16 @@ fun NativePlayerContent(
 
     var gestureVideoBoxWidthPx by remember { mutableIntStateOf(0) }
 
+    val animatedBottomBarDp by animateDpAsState(
+        targetValue = if (isMiniActive) youtubeBottomBarHeightDp else 0.dp,
+        animationSpec = tween(durationMillis = 180),
+        label = "mini_bottom_bar_offset"
+    )
+
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val statusBarTopPx = WindowInsets.statusBars.getTop(density)
         val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
+        val bottomBarHeightPx = with(density) { animatedBottomBarDp.roundToPx() }
         val screenWidthPx = constraints.maxWidth
         val screenHeightPx = constraints.maxHeight
 
@@ -489,7 +499,9 @@ fun NativePlayerContent(
         val miniVideoWidthPx = with(density) { MINI_VIDEO_WIDTH.roundToPx() }
         val miniVideoHeightPx = with(density) { MINI_BAR_HEIGHT.roundToPx() }
         val miniProgressHeightPx = with(density) { MINI_PROGRESS_HEIGHT.roundToPx() }
-        val miniBarTotalPx = miniVideoHeightPx + miniProgressHeightPx
+        val miniDividerHeightPx = with(density) { MINI_DIVIDER_HEIGHT.roundToPx() }
+        val miniBarTotalPx = miniProgressHeightPx + miniVideoHeightPx + miniDividerHeightPx
+        val miniDockBottomOffsetPx = navBarBottomPx + bottomBarHeightPx
 
         val collapseDistanceThresholdPx = with(density) { COLLAPSE_DRAG_THRESHOLD_DP.toPx() }
         val collapseFlingVelocityPx = with(density) { COLLAPSE_FLING_VELOCITY_DP.toPx() }
@@ -614,14 +626,13 @@ fun NativePlayerContent(
             }
         }
 
-        // Layer 2: MiniPlayerBar dock at bottom when MINI is active (leaves WebView area touch-through!)
+        // Layer 2: MiniPlayerBar docked directly above YouTube's bottom navigation bar (leaves WebView touch-through!)
         if (isMiniActive) {
-            val miniDockTopY = (screenHeightPx - navBarBottomPx - miniBarTotalPx + currentMiniDragY.roundToInt())
+            val miniDockTopY = (screenHeightPx - miniDockBottomOffsetPx - miniBarTotalPx + currentMiniDragY.roundToInt())
                 .coerceAtLeast(0)
             MiniPlayerBar(
                 uiState = uiState,
                 progressFlow = progressFlow,
-                navBarBottomDp = with(density) { navBarBottomPx.toDp() },
                 miniDragState = miniDraggableState,
                 onDragStopped = { velocity ->
                     coroutineScope.launch { handleMiniDragStop(velocity) }
@@ -649,7 +660,7 @@ fun NativePlayerContent(
             isMiniActive -> {
                 slotWidthPx = miniVideoWidthPx
                 slotHeightPx = miniVideoHeightPx
-                slotOffsetY = (screenHeightPx - navBarBottomPx - miniVideoHeightPx + currentMiniDragY.roundToInt())
+                slotOffsetY = (screenHeightPx - miniDockBottomOffsetPx - miniDividerHeightPx - miniVideoHeightPx + currentMiniDragY.roundToInt())
                     .coerceAtLeast(0)
             }
             else -> {
@@ -1276,7 +1287,6 @@ private fun YouTubeSeekBar(
 private fun MiniPlayerBar(
     uiState: PlayerUiState,
     progressFlow: StateFlow<PlaybackProgress>,
-    navBarBottomDp: androidx.compose.ui.unit.Dp,
     miniDragState: androidx.compose.foundation.gestures.DraggableState,
     onDragStopped: (Float) -> Unit,
     onExpand: () -> Unit,
@@ -1376,14 +1386,10 @@ private fun MiniPlayerBar(
             }
         }
 
-        if (navBarBottomDp > 0.dp) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(navBarBottomDp)
-                    .background(MiniPlayerSurfaceColor)
-            )
-        }
+        HorizontalDivider(
+            thickness = MINI_DIVIDER_HEIGHT,
+            color = Color.White.copy(alpha = 0.08f)
+        )
     }
 }
 
@@ -2144,6 +2150,7 @@ private val COLLAPSE_FLING_VELOCITY_DP = 750.dp
 private val MINI_VIDEO_WIDTH = 114.dp
 private val MINI_BAR_HEIGHT = 64.dp
 private val MINI_PROGRESS_HEIGHT = 2.dp
+private val MINI_DIVIDER_HEIGHT = 1.dp
 private val YouTubeSeekRed = Color(0xFFFF0000)
 private val PlayerAccentRed = Color(0xFFFF3B30)
 private val PlayerSurfaceBackground = Color(0xFF0F0F13)

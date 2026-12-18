@@ -2,6 +2,7 @@ package com.puretube.app.ui.browser
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
@@ -19,13 +20,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -89,6 +88,7 @@ class YouTubeWebViewController(
 ) {
     private var webView: WebView? = null
     private var latestHideShorts: Boolean = false
+    private var latestIsMiniMode: Boolean = false
     private var latestDefaultWebViewPlayback: Boolean = false
     private var isNativePlayerActive: Boolean = false
     private var isWebViewPaused: Boolean = false
@@ -108,10 +108,21 @@ class YouTubeWebViewController(
     private val _fallbackVideoId = MutableStateFlow<String?>(null)
     val fallbackVideoId: StateFlow<String?> = _fallbackVideoId.asStateFlow()
 
-    val bridge = VideoClickBridge { videoId, watchUrl ->
-        isNativePlayerActive = true
-        onOpenNativePlayer(videoId, watchUrl)
-    }
+    private val _bottomBarHeightDp = MutableStateFlow(DEFAULT_BOTTOM_BAR_DP)
+    val bottomBarHeightDp: StateFlow<Int> = _bottomBarHeightDp.asStateFlow()
+
+    private val _isFirstFrameReady = MutableStateFlow(false)
+    val isFirstFrameReady: StateFlow<Boolean> = _isFirstFrameReady.asStateFlow()
+
+    val bridge = VideoClickBridge(
+        onVideoSelected = { videoId, watchUrl ->
+            isNativePlayerActive = true
+            onOpenNativePlayer(videoId, watchUrl)
+        },
+        onBottomBarHeightChanged = { heightDp ->
+            _bottomBarHeightDp.value = heightDp
+        }
+    )
 
     internal fun attachWebView(instance: WebView) {
         webView = instance
@@ -182,7 +193,19 @@ class YouTubeWebViewController(
 
     fun syncCosmeticPreferences(hideShorts: Boolean) {
         latestHideShorts = hideShorts
-        webView?.evaluateJavascript(CosmeticCss.buildInjectionScript(hideShorts), null)
+        webView?.evaluateJavascript(
+            CosmeticCss.buildInjectionScript(hideShorts, latestIsMiniMode),
+            null
+        )
+    }
+
+    fun syncMiniPlayerPadding(isMiniMode: Boolean) {
+        if (latestIsMiniMode == isMiniMode) return
+        latestIsMiniMode = isMiniMode
+        webView?.evaluateJavascript(
+            CosmeticCss.buildInjectionScript(latestHideShorts, isMiniMode),
+            null
+        )
     }
 
     fun syncDefaultWebViewPlayback(enabled: Boolean) {
@@ -249,16 +272,22 @@ class YouTubeWebViewController(
         _isLoading.value = true
         if (!url.isNullOrBlank()) {
             _currentUrl.value = url
+            val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
+            if (host.isNotBlank() && !host.contains("youtube.com")) {
+                _bottomBarHeightDp.value = 0
+            }
         }
         syncNavigationState(view)
     }
 
     internal fun onPageCommitVisible(view: WebView) {
+        _isFirstFrameReady.value = true
         injectScripts(view)
     }
 
     internal fun onPageFinished(view: WebView, url: String?) {
         _isLoading.value = false
+        _isFirstFrameReady.value = true
         if (!url.isNullOrBlank()) {
             _currentUrl.value = url
         }
@@ -301,7 +330,10 @@ class YouTubeWebViewController(
     }
 
     private fun injectScripts(view: WebView) {
-        view.evaluateJavascript(CosmeticCss.buildInjectionScript(latestHideShorts), null)
+        view.evaluateJavascript(
+            CosmeticCss.buildInjectionScript(latestHideShorts, latestIsMiniMode),
+            null
+        )
         view.evaluateJavascript(
             VideoClickBridge.buildInterceptorScript(_fallbackVideoId.value, latestDefaultWebViewPlayback),
             null
@@ -314,6 +346,7 @@ class YouTubeWebViewController(
 
     companion object {
         const val HOME_URL = "https://m.youtube.com"
+        private const val DEFAULT_BOTTOM_BAR_DP = 48
     }
 }
 
@@ -328,7 +361,6 @@ fun YouTubeBrowserScreen(
     hideShorts: Boolean,
     defaultWebViewPlayback: Boolean,
     isObscuredByPlayer: Boolean,
-    hasMiniPlayerDocked: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
     onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
     onReturnToNativePlayer: (String) -> Unit,
@@ -348,16 +380,10 @@ fun YouTubeBrowserScreen(
         controller.syncDefaultWebViewPlayback(defaultWebViewPlayback)
     }
 
-    val safeInsets = if (hasMiniPlayerDocked) {
-        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
-    } else {
-        WindowInsets.safeDrawing
-    }
-
     Column(
         modifier = modifier
             .fillMaxSize()
-            .windowInsetsPadding(safeInsets)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
     ) {
         if (!isObscuredByPlayer) {
             BrowserTopBar(
@@ -438,6 +464,8 @@ private fun configureYouTubeWebView(
     val cookieManager = CookieManager.getInstance()
     cookieManager.setAcceptCookie(true)
     cookieManager.setAcceptThirdPartyCookies(webView, true)
+
+    webView.setBackgroundColor(AndroidColor.parseColor("#0F0F0F"))
 
     webView.settings.apply {
         javaScriptEnabled = true

@@ -8,11 +8,12 @@ import com.puretube.app.data.extractor.StreamRepository
 import org.json.JSONObject
 
 /**
- * `@JavascriptInterface` bridge receiving SPA video clicks from `m.youtube.com`
- * and forwarding extracted `videoId` values safely onto the Main Thread.
+ * `@JavascriptInterface` bridge receiving SPA video clicks and dynamic bottom-bar height
+ * measurements from `m.youtube.com`, forwarding updates safely onto the Main Thread.
  */
 class VideoClickBridge(
-    private val onVideoSelected: (videoId: String, watchUrl: String) -> Unit
+    private val onVideoSelected: (videoId: String, watchUrl: String) -> Unit,
+    private val onBottomBarHeightChanged: (heightCssPx: Int) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -53,12 +54,25 @@ class VideoClickBridge(
         }
     }
 
+    /**
+     * Receives the measured height in CSS pixels (= dp on mobile viewport) of YouTube's
+     * visible bottom navigation bar (`ytm-pivot-bar-renderer` / `.pivot-bar-renderer`).
+     */
+    @JavascriptInterface
+    fun onBottomBarHeightChanged(heightCssPx: Int) {
+        val sanitized = heightCssPx.coerceIn(0, 120)
+        mainHandler.post {
+            onBottomBarHeightChanged.invoke(sanitized)
+        }
+    }
+
     companion object {
         const val BRIDGE_NAME = "PureTubeBridge"
         private const val DEDUP_WINDOW_MS = 600L
 
         /**
-         * Builds the idempotent JavaScript SPA click & history interceptor + fallback video guard.
+         * Builds the idempotent JavaScript SPA click/history interceptor, fallback guard,
+         * and bottom pivot-bar height observer (`ResizeObserver` + `MutationObserver`).
          */
         fun buildInterceptorScript(
             bypassVideoId: String?,
@@ -111,6 +125,71 @@ class VideoClickBridge(
                         return videoId !== window.__puretubeBypassVideoId;
                     }
 
+                    function measureBottomBar() {
+                        var host = (window.location.hostname || '').toLowerCase();
+                        var heightCssPx = 0;
+                        if (host.indexOf('youtube.com') !== -1) {
+                            var bar = document.querySelector('ytm-pivot-bar-renderer, .pivot-bar-renderer');
+                            if (bar) {
+                                try {
+                                    var style = window.getComputedStyle(bar);
+                                    var opacity = parseFloat(style.opacity || '1');
+                                    var rect = bar.getBoundingClientRect();
+                                    var isHidden = style.display === 'none' ||
+                                        style.visibility === 'hidden' ||
+                                        opacity <= 0.05 ||
+                                        !!bar.closest('[hidden]');
+                                    var onScreen = rect.width > 0 &&
+                                        rect.height > 0 &&
+                                        rect.bottom > 0 &&
+                                        rect.top < window.innerHeight - 1;
+                                    if (!isHidden && onScreen) {
+                                        var h = Math.round(rect.height);
+                                        if (h > 0 && h <= 120) {
+                                            heightCssPx = h;
+                                        }
+                                    }
+                                } catch (e) {}
+                            }
+                        }
+                        if (window.__puretubeLastBottomBarH !== heightCssPx) {
+                            window.__puretubeLastBottomBarH = heightCssPx;
+                            if (window.PureTubeBridge && window.PureTubeBridge.onBottomBarHeightChanged) {
+                                window.PureTubeBridge.onBottomBarHeightChanged(heightCssPx);
+                            }
+                        }
+                        return bar || null;
+                    }
+
+                    function bindBottomBarObservers(barEl) {
+                        if (!barEl) return;
+                        if (typeof ResizeObserver !== 'undefined') {
+                            try {
+                                if (!window.__puretubeBarResizeObserver) {
+                                    window.__puretubeBarResizeObserver = new ResizeObserver(function() {
+                                        measureBottomBar();
+                                    });
+                                }
+                                if (window.__puretubeObservedBarEl !== barEl) {
+                                    if (window.__puretubeObservedBarEl) {
+                                        window.__puretubeBarResizeObserver.unobserve(window.__puretubeObservedBarEl);
+                                    }
+                                    window.__puretubeObservedBarEl = barEl;
+                                    window.__puretubeBarResizeObserver.observe(barEl);
+                                }
+                            } catch (e) {}
+                        }
+                        if (!barEl.__puretubeAttrObserved && typeof MutationObserver !== 'undefined') {
+                            barEl.__puretubeAttrObserved = true;
+                            try {
+                                var attrObs = new MutationObserver(function() {
+                                    measureBottomBar();
+                                });
+                                attrObs.observe(barEl, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+                            } catch (e) {}
+                        }
+                    }
+
                     if (!window.__puretubeSpaHooked) {
                         window.__puretubeSpaHooked = true;
 
@@ -146,8 +225,30 @@ class VideoClickBridge(
                                     }
                                 }
                             }
+                            setTimeout(function() { bindBottomBarObservers(measureBottomBar()); }, 60);
                             return res;
                         };
+
+                        var origReplaceState = history.replaceState;
+                        history.replaceState = function() {
+                            var res = origReplaceState.apply(history, arguments);
+                            setTimeout(function() { bindBottomBarObservers(measureBottomBar()); }, 60);
+                            return res;
+                        };
+
+                        window.addEventListener('popstate', function() {
+                            setTimeout(function() { bindBottomBarObservers(measureBottomBar()); }, 60);
+                        });
+                        window.addEventListener('resize', function() {
+                            measureBottomBar();
+                        });
+
+                        if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+                            var domBarObs = new MutationObserver(function() {
+                                bindBottomBarObservers(measureBottomBar());
+                            });
+                            domBarObs.observe(document.documentElement, { childList: true, subtree: true });
+                        }
 
                         document.addEventListener('play', function(event) {
                             var el = event.target;
@@ -158,6 +259,8 @@ class VideoClickBridge(
                             }
                         }, true);
                     }
+
+                    bindBottomBarObservers(measureBottomBar());
                 })();
             """.trimIndent()
         }
