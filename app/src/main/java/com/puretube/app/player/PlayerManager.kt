@@ -623,10 +623,15 @@ class PlayerManager(
 
     private fun syncProgressSnapshot() {
         val ctrl = mediaController ?: return
+        val duration = resolveDurationMs(ctrl, currentStreamData)
+        val rawPos = ctrl.currentPosition.coerceAtLeast(0L)
+        val rawBuf = ctrl.bufferedPosition.coerceAtLeast(0L)
+        val clampedPos = if (duration > 0L) rawPos.coerceIn(0L, duration) else rawPos
+        val clampedBuf = if (duration > 0L) rawBuf.coerceIn(0L, duration) else rawBuf
         _progress.value = PlaybackProgress(
-            positionMs = ctrl.currentPosition.coerceAtLeast(0L),
-            bufferedPositionMs = ctrl.bufferedPosition.coerceAtLeast(0L),
-            durationMs = resolveDurationMs(ctrl, currentStreamData)
+            positionMs = clampedPos,
+            bufferedPositionMs = clampedBuf,
+            durationMs = duration
         )
     }
 

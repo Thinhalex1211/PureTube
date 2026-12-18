@@ -19,6 +19,9 @@ class VideoClickBridge(
     @Volatile
     var bypassVideoId: String? = null
 
+    @Volatile
+    var bypassAll: Boolean = false
+
     private var lastDispatchedId: String? = null
     private var lastDispatchedAtMs: Long = 0L
 
@@ -27,7 +30,7 @@ class VideoClickBridge(
      */
     @JavascriptInterface
     fun onVideoSelected(rawUrlOrId: String?) {
-        if (rawUrlOrId.isNullOrBlank()) return
+        if (bypassAll || rawUrlOrId.isNullOrBlank()) return
         val videoId = StreamRepository.extractVideoId(rawUrlOrId) ?: return
 
         // Do not hijack playback when the user explicitly activated WebView Fallback for this video
@@ -44,7 +47,7 @@ class VideoClickBridge(
 
         val canonicalWatchUrl = "https://m.youtube.com/watch?v=$videoId"
         mainHandler.post {
-            if (videoId != bypassVideoId) {
+            if (!bypassAll && videoId != bypassVideoId) {
                 onVideoSelected.invoke(videoId, canonicalWatchUrl)
             }
         }
@@ -57,16 +60,21 @@ class VideoClickBridge(
         /**
          * Builds the idempotent JavaScript SPA click & history interceptor + fallback video guard.
          */
-        fun buildInterceptorScript(bypassVideoId: String?): String {
+        fun buildInterceptorScript(
+            bypassVideoId: String?,
+            bypassAll: Boolean = false
+        ): String {
             val quotedBypass = if (bypassVideoId.isNullOrBlank()) {
                 "null"
             } else {
                 JSONObject.quote(bypassVideoId)
             }
+            val bypassAllLiteral = if (bypassAll) "true" else "false"
 
             return """
                 (function() {
                     window.__puretubeBypassVideoId = $quotedBypass;
+                    window.__puretubeBypassAll = $bypassAllLiteral;
 
                     function extractVideoId(rawUrl) {
                         if (!rawUrl) return null;
@@ -99,7 +107,7 @@ class VideoClickBridge(
                     }
 
                     function shouldInterceptVideo(videoId) {
-                        if (!videoId) return false;
+                        if (!videoId || window.__puretubeBypassAll) return false;
                         return videoId !== window.__puretubeBypassVideoId;
                     }
 

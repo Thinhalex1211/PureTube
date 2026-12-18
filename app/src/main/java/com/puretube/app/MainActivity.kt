@@ -15,7 +15,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
@@ -33,12 +38,15 @@ import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.player.PlayerManager
 import com.puretube.app.ui.browser.YouTubeBrowserScreen
 import com.puretube.app.ui.browser.YouTubeWebViewController
+import com.puretube.app.ui.player.MINI_PLAYER_TOTAL_HEIGHT
 import com.puretube.app.ui.player.NativePlayerScreen
+import com.puretube.app.ui.player.PlayerDisplayMode
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Single-activity host uniting PureTube's ad-filtered [YouTubeBrowserScreen]
- * and Media3 [NativePlayerScreen], with PiP, orientation, immersive mode, and Back navigation.
+ * and Media3 [NativePlayerScreen], managing `HIDDEN / EXPANDED / MINI` player states,
+ * PiP, orientation, immersive mode, and smart Back navigation.
  */
 class MainActivity : ComponentActivity() {
 
@@ -46,7 +54,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var playerManager: PlayerManager
     private lateinit var webViewController: YouTubeWebViewController
 
-    private val isPlayerVisible = MutableStateFlow(false)
+    private val playerMode = MutableStateFlow(PlayerDisplayMode.HIDDEN)
     private val isInPipMode = MutableStateFlow(false)
     private val isLandscape = MutableStateFlow(false)
 
@@ -70,6 +78,9 @@ class MainActivity : ComponentActivity() {
         webViewController = YouTubeWebViewController(
             onOpenNativePlayer = { videoId, _ ->
                 openNativePlayer(videoId)
+            },
+            onWebViewPlaybackActivated = {
+                stopNativePlayerForWebView()
             }
         )
 
@@ -79,14 +90,18 @@ class MainActivity : ComponentActivity() {
         requestNotificationPermissionIfNeeded()
 
         setContent {
-            val playerVisible by isPlayerVisible.collectAsStateWithLifecycle()
+            val mode by playerMode.collectAsStateWithLifecycle()
             val pipMode by isInPipMode.collectAsStateWithLifecycle()
             val landscape by isLandscape.collectAsStateWithLifecycle()
             val hideShorts by preferences.hideShorts.collectAsStateWithLifecycle()
+            val defaultWebViewPlayback by preferences.defaultWebViewPlayback.collectAsStateWithLifecycle()
 
-            LaunchedEffect(playerVisible, landscape, pipMode) {
+            val isExpandedActive = mode == PlayerDisplayMode.EXPANDED
+            val isMiniDocked = mode == PlayerDisplayMode.MINI && !pipMode
+
+            LaunchedEffect(isExpandedActive, landscape, pipMode) {
                 updateSystemBarsVisibility(
-                    immersive = playerVisible && landscape && !pipMode
+                    immersive = isExpandedActive && landscape && !pipMode
                 )
             }
 
@@ -106,22 +121,42 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize()
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {
-                        YouTubeBrowserScreen(
-                            controller = webViewController,
-                            hideShorts = hideShorts,
-                            isObscuredByPlayer = playerVisible || pipMode,
-                            onToggleHideShorts = preferences::setHideShorts,
-                            onReturnToNativePlayer = { videoId ->
-                                openNativePlayer(videoId)
-                            }
-                        )
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            YouTubeBrowserScreen(
+                                controller = webViewController,
+                                hideShorts = hideShorts,
+                                defaultWebViewPlayback = defaultWebViewPlayback,
+                                isObscuredByPlayer = isExpandedActive || pipMode,
+                                hasMiniPlayerDocked = isMiniDocked,
+                                onToggleHideShorts = preferences::setHideShorts,
+                                onToggleDefaultWebViewPlayback = preferences::setDefaultWebViewPlayback,
+                                onReturnToNativePlayer = { videoId ->
+                                    openNativePlayer(videoId)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
 
-                        if (playerVisible) {
+                            if (isMiniDocked) {
+                                Spacer(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .navigationBarsPadding()
+                                        .height(MINI_PLAYER_TOTAL_HEIGHT)
+                                )
+                            }
+                        }
+
+                        if (mode != PlayerDisplayMode.HIDDEN) {
                             NativePlayerScreen(
                                 playerManager = playerManager,
+                                displayMode = mode,
                                 isInPipMode = pipMode,
                                 isLandscape = landscape,
-                                onBack = ::closeNativePlayer,
+                                onMinimizeToMini = ::minimizeToMiniPlayer,
+                                onExpandFromMini = ::expandMiniPlayer,
+                                onClosePlayer = ::closeNativePlayer,
                                 onEnterPip = ::enterPictureInPicture,
                                 onToggleOrientation = ::togglePlayerOrientation,
                                 onOpenWebViewFallback = ::switchToWebViewFallback
@@ -146,7 +181,7 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val state = playerManager.uiState.value
-        if (isPlayerVisible.value && (state.isPlaying || state.isBuffering)) {
+        if (playerMode.value != PlayerDisplayMode.HIDDEN && (state.isPlaying || state.isBuffering)) {
             enterPictureInPicture()
         }
     }
@@ -172,16 +207,40 @@ class MainActivity : ComponentActivity() {
         webViewController.clearFallbackMode()
         webViewController.pauseWebVideos()
         webViewController.syncNativePlayerActive(true)
-        isPlayerVisible.value = true
+        playerMode.value = PlayerDisplayMode.EXPANDED
         playerManager.playVideo(videoIdOrUrl)
+    }
+
+    private fun minimizeToMiniPlayer() {
+        if (playerMode.value != PlayerDisplayMode.EXPANDED) return
+        playerMode.value = PlayerDisplayMode.MINI
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        updateSystemBarsVisibility(immersive = false)
+        webViewController.syncNativePlayerActive(false)
+    }
+
+    private fun expandMiniPlayer() {
+        if (playerMode.value != PlayerDisplayMode.MINI) return
+        webViewController.clearFallbackMode()
+        webViewController.pauseWebVideos()
+        webViewController.syncNativePlayerActive(true)
+        playerMode.value = PlayerDisplayMode.EXPANDED
     }
 
     private fun closeNativePlayer() {
         playerManager.stopPlayback()
-        isPlayerVisible.value = false
+        playerMode.value = PlayerDisplayMode.HIDDEN
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         updateSystemBarsVisibility(immersive = false)
         webViewController.syncNativePlayerActive(false)
+    }
+
+    private fun stopNativePlayerForWebView() {
+        if (playerMode.value == PlayerDisplayMode.HIDDEN) return
+        playerManager.stopPlayback()
+        playerMode.value = PlayerDisplayMode.HIDDEN
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        updateSystemBarsVisibility(immersive = false)
     }
 
     private fun switchToWebViewFallback(watchUrl: String) {
@@ -189,7 +248,7 @@ class MainActivity : ComponentActivity() {
             StreamRepository.extractVideoId(watchUrl).orEmpty()
         }
         playerManager.stopPlayback()
-        isPlayerVisible.value = false
+        playerMode.value = PlayerDisplayMode.HIDDEN
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         updateSystemBarsVisibility(immersive = false)
         if (currentId.isNotBlank()) {
@@ -210,12 +269,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleSystemBack() {
-        if (isPlayerVisible.value) {
+        if (playerMode.value == PlayerDisplayMode.EXPANDED) {
             if (isLandscape.value) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 return
             }
-            closeNativePlayer()
+            minimizeToMiniPlayer()
             return
         }
         if (webViewController.goBack()) {

@@ -16,15 +16,26 @@ class PureTubePreferences(context: Context) {
     private val _hideShorts = MutableStateFlow(prefs.getBoolean(KEY_HIDE_SHORTS, false))
     val hideShorts: StateFlow<Boolean> = _hideShorts.asStateFlow()
 
+    private val _defaultWebViewPlayback =
+        MutableStateFlow(prefs.getBoolean(KEY_DEFAULT_WEBVIEW_PLAYBACK, false))
+    val defaultWebViewPlayback: StateFlow<Boolean> = _defaultWebViewPlayback.asStateFlow()
+
     fun setHideShorts(enabled: Boolean) {
         if (_hideShorts.value == enabled) return
         prefs.edit().putBoolean(KEY_HIDE_SHORTS, enabled).apply()
         _hideShorts.value = enabled
     }
 
+    fun setDefaultWebViewPlayback(enabled: Boolean) {
+        if (_defaultWebViewPlayback.value == enabled) return
+        prefs.edit().putBoolean(KEY_DEFAULT_WEBVIEW_PLAYBACK, enabled).apply()
+        _defaultWebViewPlayback.value = enabled
+    }
+
     companion object {
         private const val PREFS_NAME = "puretube_prefs"
         private const val KEY_HIDE_SHORTS = "hide_shorts"
+        private const val KEY_DEFAULT_WEBVIEW_PLAYBACK = "default_webview_playback"
     }
 }
 

@@ -19,11 +19,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -82,10 +84,12 @@ import kotlinx.coroutines.flow.asStateFlow
  * SPA navigation interception, WebView Fallback mode, and cookie persistence.
  */
 class YouTubeWebViewController(
-    private val onOpenNativePlayer: (videoId: String, watchUrl: String) -> Unit
+    private val onOpenNativePlayer: (videoId: String, watchUrl: String) -> Unit,
+    private val onWebViewPlaybackActivated: () -> Unit = {}
 ) {
     private var webView: WebView? = null
     private var latestHideShorts: Boolean = false
+    private var latestDefaultWebViewPlayback: Boolean = false
     private var isNativePlayerActive: Boolean = false
     private var isWebViewPaused: Boolean = false
 
@@ -152,7 +156,10 @@ class YouTubeWebViewController(
         val targetUrl = watchUrl.ifBlank { "https://m.youtube.com/watch?v=$resolvedId" }
         webView?.let { wv ->
             resumeWebViewIfPaused(wv)
-            wv.evaluateJavascript(VideoClickBridge.buildInterceptorScript(resolvedId), null)
+            wv.evaluateJavascript(
+                VideoClickBridge.buildInterceptorScript(resolvedId, latestDefaultWebViewPlayback),
+                null
+            )
             wv.loadUrl(targetUrl)
         }
     }
@@ -160,7 +167,10 @@ class YouTubeWebViewController(
     fun clearFallbackMode() {
         _fallbackVideoId.value = null
         bridge.bypassVideoId = null
-        webView?.evaluateJavascript(VideoClickBridge.buildInterceptorScript(null), null)
+        webView?.evaluateJavascript(
+            VideoClickBridge.buildInterceptorScript(null, latestDefaultWebViewPlayback),
+            null
+        )
     }
 
     fun pauseWebVideos() {
@@ -175,6 +185,21 @@ class YouTubeWebViewController(
         webView?.evaluateJavascript(CosmeticCss.buildInjectionScript(hideShorts), null)
     }
 
+    fun syncDefaultWebViewPlayback(enabled: Boolean) {
+        latestDefaultWebViewPlayback = enabled
+        bridge.bypassAll = enabled
+        webView?.evaluateJavascript(
+            VideoClickBridge.buildInterceptorScript(_fallbackVideoId.value, enabled),
+            null
+        )
+    }
+
+    internal fun isDefaultWebViewPlaybackEnabled(): Boolean = latestDefaultWebViewPlayback
+
+    internal fun notifyWebViewWatchNavigated() {
+        onWebViewPlaybackActivated()
+    }
+
     fun syncNativePlayerActive(active: Boolean) {
         isNativePlayerActive = active
         val wv = webView ?: return
@@ -185,12 +210,14 @@ class YouTubeWebViewController(
         }
 
         resumeWebViewIfPaused(wv)
-        pauseWebVideos()
-        // If SPA pushState pushed /watch?v= while not in fallback mode, step back cleanly to feed
-        val activeUrl = wv.url.orEmpty()
-        val activeId = StreamRepository.extractVideoId(activeUrl)
-        if (activeId != null && activeId != _fallbackVideoId.value && wv.canGoBack()) {
-            wv.goBack()
+        if (!latestDefaultWebViewPlayback) {
+            pauseWebVideos()
+            // If SPA pushState pushed /watch?v= while not in fallback mode, step back cleanly to feed
+            val activeUrl = wv.url.orEmpty()
+            val activeId = StreamRepository.extractVideoId(activeUrl)
+            if (activeId != null && activeId != _fallbackVideoId.value && wv.canGoBack()) {
+                wv.goBack()
+            }
         }
     }
 
@@ -248,6 +275,10 @@ class YouTubeWebViewController(
         injectScripts(view)
 
         val videoId = url?.let { StreamRepository.extractVideoId(it) } ?: return
+        if (latestDefaultWebViewPlayback) {
+            onWebViewPlaybackActivated()
+            return
+        }
         val currentFallback = _fallbackVideoId.value
         if (videoId == currentFallback) return
 
@@ -271,7 +302,10 @@ class YouTubeWebViewController(
 
     private fun injectScripts(view: WebView) {
         view.evaluateJavascript(CosmeticCss.buildInjectionScript(latestHideShorts), null)
-        view.evaluateJavascript(VideoClickBridge.buildInterceptorScript(_fallbackVideoId.value), null)
+        view.evaluateJavascript(
+            VideoClickBridge.buildInterceptorScript(_fallbackVideoId.value, latestDefaultWebViewPlayback),
+            null
+        )
     }
 
     private fun syncNavigationState(view: WebView) {
@@ -292,8 +326,11 @@ class YouTubeWebViewController(
 fun YouTubeBrowserScreen(
     controller: YouTubeWebViewController,
     hideShorts: Boolean,
+    defaultWebViewPlayback: Boolean,
     isObscuredByPlayer: Boolean,
+    hasMiniPlayerDocked: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
+    onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
     onReturnToNativePlayer: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -307,14 +344,25 @@ fun YouTubeBrowserScreen(
         controller.syncCosmeticPreferences(hideShorts)
     }
 
+    LaunchedEffect(defaultWebViewPlayback) {
+        controller.syncDefaultWebViewPlayback(defaultWebViewPlayback)
+    }
+
+    val safeInsets = if (hasMiniPlayerDocked) {
+        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+    } else {
+        WindowInsets.safeDrawing
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .windowInsetsPadding(safeInsets)
     ) {
         if (!isObscuredByPlayer) {
             BrowserTopBar(
                 isFallbackMode = fallbackVideoId != null,
+                isDefaultWebViewMode = defaultWebViewPlayback,
                 onGoHome = controller::goHome,
                 onReload = controller::reload,
                 onOpenSettings = { showSettingsSheet = true }
@@ -374,7 +422,9 @@ fun YouTubeBrowserScreen(
     if (showSettingsSheet) {
         PureTubeSettingsSheet(
             hideShorts = hideShorts,
+            defaultWebViewPlayback = defaultWebViewPlayback,
             onToggleHideShorts = onToggleHideShorts,
+            onToggleDefaultWebViewPlayback = onToggleDefaultWebViewPlayback,
             onDismiss = { showSettingsSheet = false }
         )
     }
@@ -442,10 +492,16 @@ private fun configureYouTubeWebView(
             }
 
             val videoId = StreamRepository.extractVideoId(uri.toString())
-            if (videoId != null && videoId != controller.fallbackVideoId.value) {
-                controller.pauseWebVideos()
-                controller.bridge.onVideoSelected(uri.toString())
-                return true
+            if (videoId != null) {
+                if (controller.isDefaultWebViewPlaybackEnabled()) {
+                    controller.notifyWebViewWatchNavigated()
+                    return false
+                }
+                if (videoId != controller.fallbackVideoId.value) {
+                    controller.pauseWebVideos()
+                    controller.bridge.onVideoSelected(uri.toString())
+                    return true
+                }
             }
             return false
         }
@@ -479,6 +535,7 @@ private fun configureYouTubeWebView(
 @Composable
 private fun BrowserTopBar(
     isFallbackMode: Boolean,
+    isDefaultWebViewMode: Boolean,
     onGoHome: () -> Unit,
     onReload: () -> Unit,
     onOpenSettings: () -> Unit
@@ -508,13 +565,13 @@ private fun BrowserTopBar(
                 fontWeight = FontWeight.Bold,
                 color = Color.White
             )
-            if (isFallbackMode) {
+            if (isFallbackMode || isDefaultWebViewMode) {
                 Surface(
                     color = BrowserAccentRed.copy(alpha = 0.20f),
                     shape = RoundedCornerShape(6.dp)
                 ) {
                     Text(
-                        text = "Dự phòng",
+                        text = if (isFallbackMode) "Dự phòng" else "WebView",
                         style = MaterialTheme.typography.labelSmall,
                         color = BrowserAccentRed,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
@@ -615,7 +672,9 @@ private fun FallbackBanner(
 @Composable
 private fun PureTubeSettingsSheet(
     hideShorts: Boolean,
+    defaultWebViewPlayback: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
+    onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -653,50 +712,19 @@ private fun PureTubeSettingsSheet(
                 )
             }
 
-            Surface(
-                color = Color.White.copy(alpha = 0.06f),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 60.dp)
-                        .semantics {
-                            stateDescription = if (hideShorts) "Đang bật" else "Đang tắt"
-                        }
-                        .toggleable(
-                            value = hideShorts,
-                            role = Role.Switch,
-                            onValueChange = onToggleHideShorts
-                        )
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Ẩn tab & mục Shorts",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Medium,
-                            color = Color.White
-                        )
-                        Text(
-                            text = "Ẩn tab Shorts và các kệ video ngắn trên trang chủ, kết quả tìm kiếm",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = BrowserMutedText
-                        )
-                    }
-                    Switch(
-                        checked = hideShorts,
-                        onCheckedChange = null,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = BrowserAccentRed
-                        )
-                    )
-                }
-            }
+            SettingsSwitchCard(
+                title = "Ẩn tab & mục Shorts",
+                subtitle = "Ẩn tab Shorts và các kệ video ngắn trên trang chủ, kết quả tìm kiếm",
+                checked = hideShorts,
+                onCheckedChange = onToggleHideShorts
+            )
+
+            SettingsSwitchCard(
+                title = "Mặc định phát bằng WebView (dự phòng)",
+                subtitle = "Bỏ qua trình phát Native và phát video trực tiếp trên trình duyệt chặn quảng cáo",
+                checked = defaultWebViewPlayback,
+                onCheckedChange = onToggleDefaultWebViewPlayback
+            )
 
             Surface(
                 color = Color.White.copy(alpha = 0.04f),
@@ -748,3 +776,56 @@ private val BrowserSurfaceDark = Color(0xFF121216)
 private val SheetDarkSurface = Color(0xFF18181E)
 private val BrowserAccentRed = Color(0xFFFF3B30)
 private val BrowserMutedText = Color(0xFFB8B8C2)
+
+@Composable
+private fun SettingsSwitchCard(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Surface(
+        color = Color.White.copy(alpha = 0.06f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 60.dp)
+                .semantics {
+                    stateDescription = if (checked) "Đang bật" else "Đang tắt"
+                }
+                .toggleable(
+                    value = checked,
+                    role = Role.Switch,
+                    onValueChange = onCheckedChange
+                )
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BrowserMutedText
+                )
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = BrowserAccentRed
+                )
+            )
+        }
+    }
+}
