@@ -1,4 +1,4 @@
-name: Build Debug APK & Release
+name: Build Release APK & Publish Release
 
 on:
   push:
@@ -17,8 +17,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-apk:
-    name: Build PureTube Debug APK
+  build-release-apk:
+    name: Build PureTube Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -34,29 +34,35 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Cache CI debug keystore for direct upgrade installs
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: puretube-ci-debug-keystore-v1
-
-      - name: Restore fixed debug keystore from GitHub Secret (if set)
+      - name: Restore Release signing keystore
         env:
-          DEBUG_KEYSTORE_B64: ${{ secrets.PURETUBE_DEBUG_KEYSTORE_B64 }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [[ -n "$DEBUG_KEYSTORE_B64" ]]; then
-            mkdir -p "$HOME/.android"
-            echo "$DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
-            echo "Restored fixed debug keystore from secret PURETUBE_DEBUG_KEYSTORE_B64."
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "ERROR: Missing one or more required signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
+            exit 1
           fi
+          echo "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > puretube-signing.jks
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Build Signed Release APK
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/puretube-signing.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon
 
-      - name: Prepare versioned APK filename
+      - name: Cleanup keystore from runner workspace
+        if: always()
+        run: rm -f puretube-signing.jks keystore.properties
+
+      - name: Prepare versioned Release APK
         id: apk
         run: |
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
@@ -72,30 +78,37 @@ jobs:
 
           APK_NAME="PureTube-${TAG}.apk"
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+          cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "apk_path=dist/${APK_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload APK workflow artifact
+      - name: Upload Release APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: PureTube-${{ steps.apk.outputs.tag }}
           path: ${{ steps.apk.outputs.apk_path }}
 
-      - name: Publish APK to GitHub Releases
+      - name: Publish Release APK to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.apk.outputs.tag }}"
           APK_PATH="${{ steps.apk.outputs.apk_path }}"
           TITLE="PureTube ${TAG}"
+          BODY="Bản phát hành chính thức **${TITLE}** (Release APK đã tối ưu hiệu năng phát 1080p/4K và ký cố định để cập nhật trực tiếp).
+
+          ### Hướng dẫn cài đặt / cập nhật
+          - Tải tệp \`${{ steps.apk.outputs.apk_name }}\` bên dưới về điện thoại Android (8.0+) và mở để cài đặt.
+          - Từ phiên bản Release này trở đi, khi có bản mới chỉ cần tải và bấm **Cập nhật** trực tiếp để giữ nguyên đăng nhập Google và cài đặt cá nhân.
+          - Tự động đóng gói từ commit \`${GITHUB_SHA::7}\`."
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_PATH" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$BODY"
           else
             gh release create "$TAG" "$APK_PATH" \
               --title "$TITLE" \
-              --notes "Automated PureTube debug build (${{ steps.apk.outputs.apk_name }}) from commit ${GITHUB_SHA::7}."
+              --notes "$BODY"
           fi

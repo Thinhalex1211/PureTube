@@ -1,6 +1,7 @@
 package com.puretube.app.ui.browser
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.net.Uri
@@ -13,6 +14,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,15 +32,23 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -50,17 +60,21 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -69,14 +83,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.selection.toggleable
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.puretube.app.BuildConfig
 import com.puretube.app.data.adblock.AdBlockFilter
 import com.puretube.app.data.adblock.CosmeticCss
 import com.puretube.app.data.extractor.StreamRepository
+import com.puretube.app.data.updater.AppUpdateChecker
+import com.puretube.app.data.updater.UpdateCheckResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
  * Main-thread controller managing PureTube's embedded YouTube [WebView],
@@ -244,6 +262,16 @@ class YouTubeWebViewController(
         }
     }
 
+    fun setWebViewFrozen(frozen: Boolean) {
+        val wv = webView ?: return
+        if (frozen) {
+            pauseWebVideos()
+            pauseWebViewIfActive(wv)
+        } else {
+            resumeWebViewIfPaused(wv)
+        }
+    }
+
     private fun pauseWebViewIfActive(wv: WebView) {
         if (!isWebViewPaused) {
             wv.onPause()
@@ -358,6 +386,7 @@ class YouTubeWebViewController(
 @Composable
 fun YouTubeBrowserScreen(
     controller: YouTubeWebViewController,
+    updateChecker: AppUpdateChecker,
     hideShorts: Boolean,
     defaultWebViewPlayback: Boolean,
     isObscuredByPlayer: Boolean,
@@ -378,6 +407,10 @@ fun YouTubeBrowserScreen(
 
     LaunchedEffect(defaultWebViewPlayback) {
         controller.syncDefaultWebViewPlayback(defaultWebViewPlayback)
+    }
+
+    LaunchedEffect(isObscuredByPlayer) {
+        controller.setWebViewFrozen(isObscuredByPlayer)
     }
 
     Column(
@@ -435,7 +468,10 @@ fun YouTubeBrowserScreen(
                 },
                 update = { wv ->
                     controller.attachWebView(wv)
-                    wv.visibility = if (isObscuredByPlayer) View.GONE else View.VISIBLE
+                    val targetVisibility = if (isObscuredByPlayer) View.GONE else View.VISIBLE
+                    if (wv.visibility != targetVisibility) {
+                        wv.visibility = targetVisibility
+                    }
                 },
                 onRelease = { wv ->
                     controller.detachWebView(wv)
@@ -447,6 +483,7 @@ fun YouTubeBrowserScreen(
 
     if (showSettingsSheet) {
         PureTubeSettingsSheet(
+            updateChecker = updateChecker,
             hideShorts = hideShorts,
             defaultWebViewPlayback = defaultWebViewPlayback,
             onToggleHideShorts = onToggleHideShorts,
@@ -699,6 +736,7 @@ private fun FallbackBanner(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PureTubeSettingsSheet(
+    updateChecker: AppUpdateChecker,
     hideShorts: Boolean,
     defaultWebViewPlayback: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
@@ -706,6 +744,9 @@ private fun PureTubeSettingsSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var updateState by remember { mutableStateOf<UpdateCheckResult>(UpdateCheckResult.Idle) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -755,6 +796,83 @@ private fun PureTubeSettingsSheet(
             )
 
             Surface(
+                color = Color.White.copy(alpha = 0.06f),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(
+                        enabled = updateState !is UpdateCheckResult.Checking,
+                        role = Role.Button
+                    ) {
+                        scope.launch {
+                            updateState = UpdateCheckResult.Checking
+                            updateState = updateChecker.checkForUpdate()
+                        }
+                    }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 60.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = BrowserAccentRed,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Kiểm tra cập nhật",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White
+                        )
+                        val statusText = when (val state = updateState) {
+                            UpdateCheckResult.Idle ->
+                                "Phiên bản hiện tại: v${BuildConfig.VERSION_NAME}"
+                            UpdateCheckResult.Checking ->
+                                "Đang kiểm tra trên GitHub Releases..."
+                            is UpdateCheckResult.UpToDate ->
+                                "Bạn đang sử dụng phiên bản mới nhất (${state.currentTag})"
+                            is UpdateCheckResult.UpdateAvailable ->
+                                "Có bản mới ${state.release.tagName} • Chạm để tải"
+                            is UpdateCheckResult.Error ->
+                                state.message
+                        }
+                        val statusColor = when (updateState) {
+                            is UpdateCheckResult.UpToDate -> Color(0xFF4ADE80)
+                            is UpdateCheckResult.UpdateAvailable -> BrowserAccentRed
+                            else -> BrowserMutedText
+                        }
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = statusColor
+                        )
+                    }
+                    if (updateState is UpdateCheckResult.Checking) {
+                        CircularProgressIndicator(
+                            color = BrowserAccentRed,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = BrowserMutedText,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            Surface(
                 color = Color.White.copy(alpha = 0.04f),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -789,7 +907,7 @@ private fun PureTubeSettingsSheet(
             }
 
             Text(
-                text = "Phiên bản v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                text = "Phiên bản hiện tại: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
                 style = MaterialTheme.typography.labelSmall,
                 color = BrowserMutedText.copy(alpha = 0.72f),
                 modifier = Modifier
@@ -797,6 +915,76 @@ private fun PureTubeSettingsSheet(
                     .padding(top = 4.dp)
             )
         }
+    }
+
+    val availableRelease = (updateState as? UpdateCheckResult.UpdateAvailable)?.release
+    if (availableRelease != null) {
+        AlertDialog(
+            onDismissRequest = { updateState = UpdateCheckResult.Idle },
+            containerColor = SheetDarkSurface,
+            titleContentColor = Color.White,
+            textContentColor = Color.White,
+            title = {
+                Text(
+                    text = "Có bản cập nhật mới (${availableRelease.tagName})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Phiên bản hiện tại: v${BuildConfig.VERSION_NAME} → ${availableRelease.tagName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BrowserAccentRed
+                    )
+                    Text(
+                        text = availableRelease.body.ifBlank {
+                            "Phiên bản mới đã phát hành trên GitHub Releases. Nhấn \"Tải bản mới\" để tải tệp APK về cập nhật."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.88f)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val intent = Intent(Intent.ACTION_VIEW, availableRelease.downloadUrl.toUri()).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        runCatching { context.startActivity(intent) }
+                        updateState = UpdateCheckResult.Idle
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BrowserAccentRed,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(text = "Tải bản mới")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { updateState = UpdateCheckResult.Idle }) {
+                    Text(
+                        text = "Để sau",
+                        color = BrowserMutedText
+                    )
+                }
+            }
+        )
     }
 }
 

@@ -101,6 +101,7 @@ class PlayerManager(
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private var loadJob: Job? = null
+    private var commentsDelayJob: Job? = null
     private var progressJob: Job? = null
 
     private var currentStreamData: ExtractedStreamData? = null
@@ -237,6 +238,7 @@ class PlayerManager(
         connect()
 
         loadJob?.cancel()
+        commentsDelayJob?.cancel()
         loadJob = scope.launch {
             val parsedId = StreamRepository.extractVideoId(trimmed) ?: trimmed
             val fallbackWatchUrl = if (trimmed.startsWith("http")) {
@@ -296,14 +298,14 @@ class PlayerManager(
                             startPositionMs = 0L,
                             playWhenReady = true
                         )
-                        commentsRepository.loadComments(data.videoId, data.watchUrl)
+                        scheduleCommentsLoad(data.videoId, data.watchUrl)
                     } else if (!data.hlsUrl.isNullOrBlank()) {
                         prepareHlsOnController(
                             data = data,
                             hlsUrl = data.hlsUrl,
                             playWhenReady = true
                         )
-                        commentsRepository.loadComments(data.videoId, data.watchUrl)
+                        scheduleCommentsLoad(data.videoId, data.watchUrl)
                     } else {
                         _uiState.update {
                             it.copy(
@@ -409,6 +411,7 @@ class PlayerManager(
 
     fun stopPlayback() {
         loadJob?.cancel()
+        commentsDelayJob?.cancel()
         progressJob?.cancel()
         progressUpdatesEnabled = false
         currentStreamData = null
@@ -442,6 +445,7 @@ class PlayerManager(
 
     fun release() {
         loadJob?.cancel()
+        commentsDelayJob?.cancel()
         progressJob?.cancel()
         mediaController?.removeListener(playerListener)
         mediaController = null
@@ -656,6 +660,14 @@ class PlayerManager(
         }
     }
 
+    private fun scheduleCommentsLoad(videoId: String, watchUrl: String) {
+        commentsDelayJob?.cancel()
+        commentsDelayJob = scope.launch {
+            delay(COMMENTS_LOAD_DELAY_MS)
+            commentsRepository.loadComments(videoId, watchUrl)
+        }
+    }
+
     private fun resolveDurationMs(
         controller: Player?,
         data: ExtractedStreamData?
@@ -674,6 +686,7 @@ class PlayerManager(
         )
         private const val NORMAL_PITCH = 1.0f
         private const val SEEK_STEP_MS = 10_000L
+        private const val COMMENTS_LOAD_DELAY_MS = 350L
         private const val PROGRESS_POLL_INTERVAL_MS = 250L
     }
 }

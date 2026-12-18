@@ -1,5 +1,8 @@
 package com.puretube.app.data.extractor
 
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.os.Build
 import androidx.core.text.HtmlCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -115,6 +118,7 @@ class StreamRepository(
     val extractionState: StateFlow<StreamExtractionState> = _extractionState.asStateFlow()
 
     private val latestRequestToken = AtomicLong(0L)
+    private val hasHardwareAv1Decoder: Boolean by lazy { detectHardwareAv1Support() }
 
     suspend fun loadStreams(videoIdOrUrl: String): StreamExtractionState {
         val videoId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
@@ -392,15 +396,16 @@ class StreamRepository(
     /**
      * Scores hardware decoding compatibility per resolution tier.
      *
-     * Note: YouTube serves AV1 (`av01`) inside `MPEG_4` containers, so `av01` MUST be checked
-     * explicitly first to avoid software AV1 decoding stutter on mobile devices at 2x-8x speed.
+     * Note: YouTube serves AV1 (`av01`) inside `MPEG_4` containers, so `av01` is checked
+     * explicitly first and ranked lowest (only above software fallback when `MediaCodecList`
+     * confirms a hardware AV1 decoder) so H.264/AVC (`<= 1080p`) and VP9 (`> 1080p`) win.
      */
     private fun codecPreferenceScore(stream: VideoStream, height: Int): Int {
         val codec = stream.codec.orEmpty().lowercase()
         val format = stream.format
 
         if (codec.startsWith("av01") || codec.contains("av1")) {
-            return 0
+            return if (hasHardwareAv1Decoder) 2 else 0
         }
 
         return if (height <= 1080) {
@@ -418,6 +423,25 @@ class StreamRepository(
                 else -> 1
             }
         }
+    }
+
+    private fun detectHardwareAv1Support(): Boolean {
+        return runCatching {
+            val codecList = MediaCodecList(MediaCodecList.ALL_CODECS)
+            codecList.codecInfos.any { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals("video/av01", ignoreCase = true) } &&
+                    isHardwareAcceleratedCodec(info)
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun isHardwareAcceleratedCodec(info: MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return info.isHardwareAccelerated
+        }
+        val name = info.name.lowercase()
+        return !name.startsWith("omx.google.") && !name.startsWith("c2.android.")
     }
 
     private fun resolveHeight(stream: VideoStream): Int {

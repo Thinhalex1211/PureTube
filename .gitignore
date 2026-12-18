@@ -24,6 +24,8 @@ Thumbs.db
 *.pem
 *.key
 keystore.properties
+keystore_base64.txt
+puretube-signing.jks
 google-services.json
 .env
 .env.*

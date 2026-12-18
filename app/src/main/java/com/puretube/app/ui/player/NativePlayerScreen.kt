@@ -101,6 +101,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
@@ -117,6 +118,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
 import com.puretube.app.R
 import com.puretube.app.data.extractor.CommentsUiState
 import com.puretube.app.data.extractor.RelatedVideoItem
@@ -621,7 +624,13 @@ fun NativePlayerContent(
                         .offset { IntOffset(0, detailsTopOffsetPx) }
                         .fillMaxWidth()
                         .height(with(density) { detailsHeightPx.toDp() })
-                        .graphicsLayer { alpha = detailsAlpha }
+                        .then(
+                            if (isActivelyDraggedDown) {
+                                Modifier.graphicsLayer { alpha = detailsAlpha }
+                            } else {
+                                Modifier
+                            }
+                        )
                 )
             }
         }
@@ -679,7 +688,13 @@ fun NativePlayerContent(
 
         Box(
             modifier = Modifier
-                .offset { IntOffset(0, slotOffsetY) }
+                .then(
+                    if (slotOffsetY != 0) {
+                        Modifier.offset { IntOffset(0, slotOffsetY) }
+                    } else {
+                        Modifier
+                    }
+                )
                 .size(
                     width = with(density) { slotWidthPx.toDp() },
                     height = with(density) { slotHeightPx.toDp() }
@@ -1832,8 +1847,19 @@ private fun ChannelAvatar(
     uploaderName: String
 ) {
     if (!avatarUrl.isNullOrBlank()) {
+        val context = LocalContext.current
+        val density = LocalDensity.current
+        val sizePx = with(density) { 38.dp.roundToPx() }.coerceAtLeast(1)
+        val imageRequest = remember(avatarUrl, sizePx, context) {
+            ImageRequest.Builder(context)
+                .data(avatarUrl)
+                .size(sizePx, sizePx)
+                .precision(Precision.INEXACT)
+                .crossfade(false)
+                .build()
+        }
         AsyncImage(
-            model = avatarUrl,
+            model = imageRequest,
             contentDescription = uploaderName,
             contentScale = ContentScale.Crop,
             modifier = Modifier
@@ -1880,8 +1906,20 @@ private fun RelatedVideoRow(
                 .clip(RoundedCornerShape(10.dp))
                 .background(CardSurfaceColor)
         ) {
+            val context = LocalContext.current
+            val density = LocalDensity.current
+            val widthPx = with(density) { 148.dp.roundToPx() }.coerceAtLeast(1)
+            val heightPx = with(density) { 83.dp.roundToPx() }.coerceAtLeast(1)
+            val imageRequest = remember(item.thumbnailUrl, widthPx, heightPx, context) {
+                ImageRequest.Builder(context)
+                    .data(item.thumbnailUrl)
+                    .size(widthPx, heightPx)
+                    .precision(Precision.INEXACT)
+                    .crossfade(false)
+                    .build()
+            }
             AsyncImage(
-                model = item.thumbnailUrl,
+                model = imageRequest,
                 contentDescription = item.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

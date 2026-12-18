@@ -137,6 +137,7 @@ class MainActivity : ComponentActivity() {
                     Box(modifier = Modifier.fillMaxSize()) {
                         YouTubeBrowserScreen(
                             controller = webViewController,
+                            updateChecker = app.updateChecker,
                             hideShorts = hideShorts,
                             defaultWebViewPlayback = defaultWebViewPlayback,
                             isObscuredByPlayer = isExpandedActive || pipMode,

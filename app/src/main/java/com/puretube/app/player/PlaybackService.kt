@@ -10,8 +10,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -54,12 +56,17 @@ class PlaybackService : MediaSessionService() {
             .build()
         streamingHttpClient = okHttpClient
 
-        val httpDataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
-        val defaultMediaSourceFactory = DefaultMediaSourceFactory(httpDataSourceFactory)
+        val okHttpDataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
+        val chunkedDataSourceFactory = ChunkedHttpDataSource.Factory(okHttpDataSourceFactory)
+        val defaultMediaSourceFactory = DefaultMediaSourceFactory(chunkedDataSourceFactory)
         val pureTubeMediaSourceFactory = PureTubeMediaSourceFactory(
             delegate = defaultMediaSourceFactory,
-            httpDataSourceFactory = httpDataSourceFactory
+            httpDataSourceFactory = chunkedDataSourceFactory
         )
+
+        val renderersFactory = DefaultRenderersFactory(this).apply {
+            setEnableDecoderFallback(true)
+        }
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -77,12 +84,13 @@ class PlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        val player = ExoPlayer.Builder(this)
+        val player = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(pureTubeMediaSourceFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
             .setSeekBackIncrementMs(SEEK_INCREMENT_MS)
             .setSeekForwardIncrementMs(SEEK_INCREMENT_MS)
             .build()
@@ -170,7 +178,7 @@ class PlaybackService : MediaSessionService() {
 
     private class PureTubeMediaSourceFactory(
         private val delegate: DefaultMediaSourceFactory,
-        private val httpDataSourceFactory: OkHttpDataSource.Factory
+        private val httpDataSourceFactory: HttpDataSource.Factory
     ) : MediaSource.Factory {
 
         override fun createMediaSource(mediaItem: MediaItem): MediaSource {
@@ -235,11 +243,11 @@ class PlaybackService : MediaSessionService() {
         private const val HTTP_TIMEOUT_SECONDS = 20L
         private const val SEEK_INCREMENT_MS = 10_000L
 
-        // Tuned for fast initial start (~1.5s) and ample ahead buffer for 1080p at 2x-8x speed
+        // Tuned for fast initial start (~1.5s) and ample ahead buffer for 1080p at 1x-8x speed
         private const val MIN_BUFFER_MS = 20_000
-        private const val MAX_BUFFER_MS = 60_000
+        private const val MAX_BUFFER_MS = 50_000
         private const val BUFFER_FOR_PLAYBACK_MS = 1_500
-        private const val BUFFER_FOR_REBUFFER_MS = 3_000
+        private const val BUFFER_FOR_REBUFFER_MS = 2_500
         private const val TARGET_BUFFER_BYTES = 64 * 1024 * 1024
 
         const val EXTRA_VIDEO_URL = "puretube_video_url"
