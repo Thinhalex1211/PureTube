@@ -3,14 +3,25 @@ package com.puretube.app.ui.player
 import android.annotation.SuppressLint
 import android.view.LayoutInflater
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -20,6 +31,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -50,13 +63,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.FastForward
-import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Headphones
@@ -80,6 +91,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -161,6 +173,7 @@ data class DoubleTapSeekFeedback(
 fun NativePlayerScreen(
     playerManager: PlayerManager,
     displayMode: PlayerDisplayMode,
+    isClosingMini: Boolean,
     isInPipMode: Boolean,
     isLandscape: Boolean,
     youtubeBottomBarHeightDp: Dp,
@@ -179,9 +192,7 @@ fun NativePlayerScreen(
 
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
     var isScrubbing by remember { mutableStateOf(false) }
-    var showSpeedSheet by rememberSaveable { mutableStateOf(false) }
-    var showQualitySheet by rememberSaveable { mutableStateOf(false) }
-    var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
+    var activeSheetPage by rememberSaveable { mutableStateOf<PlayerSheetPage?>(null) }
     var showCommentsSheet by rememberSaveable { mutableStateOf(false) }
     var isDescriptionExpanded by rememberSaveable(uiState.videoId) { mutableStateOf(false) }
     var interactionTick by remember { mutableLongStateOf(0L) }
@@ -189,9 +200,7 @@ fun NativePlayerScreen(
 
     LaunchedEffect(isInPipMode, displayMode) {
         if (isInPipMode || displayMode != PlayerDisplayMode.EXPANDED) {
-            showSpeedSheet = false
-            showQualitySheet = false
-            showSettingsSheet = false
+            activeSheetPage = null
             showCommentsSheet = false
             seekFeedback = null
             isScrubbing = false
@@ -211,6 +220,7 @@ fun NativePlayerScreen(
     }
 
     val shouldPollProgress = !isInPipMode &&
+        !isClosingMini &&
         !uiState.isLoadingStreams &&
         uiState.errorMessage == null &&
         ((displayMode == PlayerDisplayMode.EXPANDED && controlsVisible) ||
@@ -228,9 +238,7 @@ fun NativePlayerScreen(
         controlsVisible,
         isScrubbing,
         uiState.isPlaying,
-        showSpeedSheet,
-        showQualitySheet,
-        showSettingsSheet,
+        activeSheetPage,
         showCommentsSheet,
         isInPipMode,
         interactionTick
@@ -239,9 +247,7 @@ fun NativePlayerScreen(
             controlsVisible &&
             !isScrubbing &&
             uiState.isPlaying &&
-            !showSpeedSheet &&
-            !showQualitySheet &&
-            !showSettingsSheet &&
+            activeSheetPage == null &&
             !showCommentsSheet &&
             !isInPipMode
         ) {
@@ -288,6 +294,7 @@ fun NativePlayerScreen(
         progressFlow = playerManager.progress,
         player = player,
         displayMode = displayMode,
+        isClosingMini = isClosingMini,
         isInPipMode = isInPipMode,
         isLandscape = isLandscape,
         youtubeBottomBarHeightDp = youtubeBottomBarHeightDp,
@@ -319,11 +326,11 @@ fun NativePlayerScreen(
         },
         onOpenSpeedSheet = {
             interactionTick++
-            showSpeedSheet = true
+            activeSheetPage = PlayerSheetPage.SPEED
         },
         onOpenSettingsSheet = {
             interactionTick++
-            showSettingsSheet = true
+            activeSheetPage = PlayerSheetPage.SETTINGS
         },
         onOpenCommentsSheet = {
             showCommentsSheet = true
@@ -346,57 +353,32 @@ fun NativePlayerScreen(
             controlsVisible = true
             seekFeedback = null
             showCommentsSheet = false
-            showSettingsSheet = false
+            activeSheetPage = null
             interactionTick++
             playerManager.playVideo(related.videoId)
         },
         modifier = modifier
     )
 
-    if (!isInPipMode && displayMode == PlayerDisplayMode.EXPANDED && showSettingsSheet) {
+    val currentSheetPage = activeSheetPage
+    if (!isInPipMode && displayMode == PlayerDisplayMode.EXPANDED && currentSheetPage != null) {
         PlayerSettingsSheet(
+            initialPage = currentSheetPage,
+            qualityOptions = uiState.qualityOptions,
+            selectedQuality = uiState.selectedQuality,
+            isLiveStream = uiState.isLiveStream,
+            currentSpeed = uiState.playbackSpeed,
             currentQualityLabel = qualityChipText(uiState.selectedQuality, uiState.isLiveStream),
             currentSpeedLabel = formatPlaybackSpeed(uiState.playbackSpeed),
-            onOpenQuality = {
-                showSettingsSheet = false
-                showQualitySheet = true
-                interactionTick++
-            },
-            onOpenSpeed = {
-                showSettingsSheet = false
-                showSpeedSheet = true
-                interactionTick++
-            },
+            onSelectQuality = playerManager::selectQuality,
+            onSelectSpeed = playerManager::setSpeed,
             onSwitchToWebView = {
-                showSettingsSheet = false
+                activeSheetPage = null
                 openWebViewFallback()
             },
+            onPageChanged = { interactionTick++ },
             onDismiss = {
-                showSettingsSheet = false
-                interactionTick++
-            }
-        )
-    }
-
-    if (!isInPipMode && displayMode == PlayerDisplayMode.EXPANDED && showSpeedSheet) {
-        SpeedSelectorSheet(
-            currentSpeed = uiState.playbackSpeed,
-            onSelectSpeed = playerManager::setSpeed,
-            onDismiss = {
-                showSpeedSheet = false
-                interactionTick++
-            }
-        )
-    }
-
-    if (!isInPipMode && displayMode == PlayerDisplayMode.EXPANDED && showQualitySheet) {
-        QualitySelectorSheet(
-            options = uiState.qualityOptions,
-            selectedOption = uiState.selectedQuality,
-            isLiveStream = uiState.isLiveStream,
-            onSelectQuality = playerManager::selectQuality,
-            onDismiss = {
-                showQualitySheet = false
+                activeSheetPage = null
                 interactionTick++
             }
         )
@@ -440,6 +422,7 @@ fun NativePlayerContent(
     progressFlow: StateFlow<PlaybackProgress>,
     player: Player?,
     displayMode: PlayerDisplayMode,
+    isClosingMini: Boolean,
     isInPipMode: Boolean,
     isLandscape: Boolean,
     youtubeBottomBarHeightDp: Dp,
@@ -476,32 +459,77 @@ fun NativePlayerContent(
     val isMiniActive = !effectiveFullscreen && displayMode == PlayerDisplayMode.MINI
     val isPortraitExpanded = !effectiveFullscreen && displayMode == PlayerDisplayMode.EXPANDED
 
+    val expandProgress = remember(displayMode) {
+        Animatable(if (isPortraitExpanded) 0f else 1f)
+    }
+    val miniEnterProgress = remember(displayMode) {
+        Animatable(if (isMiniActive) 0f else 1f)
+    }
+    val miniDismissProgress = remember(displayMode) { Animatable(0f) }
     val expandedDragOffsetY = remember { Animatable(0f) }
     val miniDragOffsetY = remember { Animatable(0f) }
 
-    LaunchedEffect(isPortraitExpanded) {
-        if (!isPortraitExpanded) {
+    val miniBarVisibleState = remember(displayMode) { MutableTransitionState(false) }
+    LaunchedEffect(isMiniActive, isClosingMini) {
+        miniBarVisibleState.targetState = isMiniActive && !isClosingMini
+    }
+
+    LaunchedEffect(displayMode, effectiveFullscreen) {
+        if (effectiveFullscreen) {
+            expandProgress.snapTo(1f)
+            miniEnterProgress.snapTo(1f)
+            miniDismissProgress.snapTo(0f)
             expandedDragOffsetY.snapTo(0f)
+            miniDragOffsetY.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (isPortraitExpanded) {
+            expandedDragOffsetY.snapTo(0f)
+            if (expandProgress.value < 1f) {
+                expandProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+                )
+            }
+        } else if (isMiniActive) {
+            miniDragOffsetY.snapTo(0f)
+            if (miniEnterProgress.value < 1f) {
+                miniEnterProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
+                )
+            }
+        } else {
+            expandedDragOffsetY.snapTo(0f)
+            miniDragOffsetY.snapTo(0f)
         }
     }
-    LaunchedEffect(isMiniActive) {
-        if (!isMiniActive) {
-            miniDragOffsetY.snapTo(0f)
+
+    LaunchedEffect(isClosingMini, isMiniActive) {
+        if (isMiniActive && isClosingMini) {
+            miniDismissProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
+            )
+        } else if (!isClosingMini) {
+            miniDismissProgress.snapTo(0f)
         }
     }
 
     var gestureVideoBoxWidthPx by remember { mutableIntStateOf(0) }
 
-    val animatedBottomBarDp by animateDpAsState(
+    val animatedBottomBarDpState = animateDpAsState(
         targetValue = if (isMiniActive) youtubeBottomBarHeightDp else 0.dp,
-        animationSpec = tween(durationMillis = 180),
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
         label = "mini_bottom_bar_offset"
     )
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val statusBarTopPx = WindowInsets.statusBars.getTop(density)
         val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
-        val bottomBarHeightPx = with(density) { animatedBottomBarDp.roundToPx() }
         val screenWidthPx = constraints.maxWidth
         val screenHeightPx = constraints.maxHeight
 
@@ -511,11 +539,11 @@ fun NativePlayerContent(
         val miniProgressHeightPx = with(density) { MINI_PROGRESS_HEIGHT.roundToPx() }
         val miniDividerHeightPx = with(density) { MINI_DIVIDER_HEIGHT.roundToPx() }
         val miniBarTotalPx = miniProgressHeightPx + miniVideoHeightPx + miniDividerHeightPx
-        val miniDockBottomOffsetPx = navBarBottomPx + bottomBarHeightPx
 
         val collapseDistanceThresholdPx = with(density) { COLLAPSE_DRAG_THRESHOLD_DP.toPx() }
         val collapseFlingVelocityPx = with(density) { COLLAPSE_FLING_VELOCITY_DP.toPx() }
         val minFlingDragPx = with(density) { 18.dp.toPx() }
+        val dragHideControlsThresholdPx = with(density) { 8.dp.toPx() }
         val maxExpandedDragPx = (screenHeightPx - statusBarTopPx - miniVideoHeightPx - navBarBottomPx)
             .toFloat()
             .coerceAtLeast(collapseDistanceThresholdPx * 1.5f)
@@ -524,12 +552,36 @@ fun NativePlayerContent(
         val miniExpandVelocityPx = with(density) { 600.dp.toPx() }
         val maxMiniLiftPx = with(density) { 110.dp.toPx() }
 
-        val currentDragY = if (isPortraitExpanded) expandedDragOffsetY.value else 0f
-        val currentMiniDragY = if (isMiniActive) miniDragOffsetY.value else 0f
-
         val collapseRangePx = with(density) { 260.dp.toPx() }.coerceAtLeast(1f)
-        val expandedDragProgress = (currentDragY / collapseRangePx).coerceIn(0f, 1f)
-        val isActivelyDraggedDown = currentDragY > with(density) { 8.dp.toPx() }
+        val expandEntranceTravelPx = (screenHeightPx * 0.42f)
+            .coerceAtLeast(with(density) { 220.dp.toPx() })
+        val miniSlideHideDistancePx = (miniBarTotalPx + navBarBottomPx + with(density) { 56.dp.toPx() })
+
+        val isActivelyDraggedDown by remember(isPortraitExpanded, dragHideControlsThresholdPx) {
+            derivedStateOf {
+                isPortraitExpanded && expandedDragOffsetY.value > dragHideControlsThresholdPx
+            }
+        }
+        val needsExpandTransform by remember(isPortraitExpanded) {
+            derivedStateOf {
+                isPortraitExpanded &&
+                    (expandProgress.value < 0.999f || expandedDragOffsetY.value > 0.5f)
+            }
+        }
+        val needsMiniTransform by remember(isMiniActive) {
+            derivedStateOf {
+                isMiniActive && (
+                    miniEnterProgress.value < 0.999f ||
+                        miniDismissProgress.value > 0.001f ||
+                        kotlin.math.abs(miniDragOffsetY.value) > 0.5f
+                    )
+            }
+        }
+        val isMiniDragging by remember(isMiniActive) {
+            derivedStateOf {
+                isMiniActive && kotlin.math.abs(miniDragOffsetY.value) > 0.5f
+            }
+        }
 
         val expandedDraggableState = rememberDraggableState { delta ->
             coroutineScope.launch {
@@ -556,7 +608,7 @@ fun NativePlayerContent(
                 expandedDragOffsetY.animateTo(
                     targetValue = 0f,
                     animationSpec = spring(
-                        dampingRatio = 0.82f,
+                        dampingRatio = Spring.DampingRatioNoBouncy,
                         stiffness = Spring.StiffnessMediumLow
                     )
                 )
@@ -574,7 +626,7 @@ fun NativePlayerContent(
                 miniDragOffsetY.animateTo(
                     targetValue = 0f,
                     animationSpec = spring(
-                        dampingRatio = 0.82f,
+                        dampingRatio = Spring.DampingRatioNoBouncy,
                         stiffness = Spring.StiffnessMediumLow
                     )
                 )
@@ -589,37 +641,47 @@ fun NativePlayerContent(
                     .background(Color.Black)
             )
         } else if (isPortraitExpanded) {
-            // Solid dark backdrop behind video & details (dims smoothly during vertical collapse drag)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        PlayerSurfaceBackground.copy(
-                            alpha = (1f - expandedDragProgress * 0.45f).coerceIn(0.45f, 1f)
-                        )
+                    .then(
+                        if (needsExpandTransform) {
+                            Modifier.graphicsLayer {
+                                val dragFade = (1f - (expandedDragOffsetY.value / collapseRangePx) * 0.45f)
+                                    .coerceIn(0.45f, 1f)
+                                alpha = (expandProgress.value * dragFade).coerceIn(0f, 1f)
+                            }
+                        } else {
+                            Modifier
+                        }
                     )
+                    .background(PlayerSurfaceBackground)
             )
 
-            // Status bar background strip aligned behind top edge
             if (statusBarTopPx > 0) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(with(density) { statusBarTopPx.toDp() })
-                        .background(
-                            Color.Black.copy(
-                                alpha = (1f - expandedDragProgress * 0.6f).coerceIn(0.3f, 1f)
-                            )
+                        .then(
+                            if (needsExpandTransform) {
+                                Modifier.graphicsLayer {
+                                    val dragFade = (1f - (expandedDragOffsetY.value / collapseRangePx) * 0.6f)
+                                        .coerceIn(0.3f, 1f)
+                                    alpha = (expandProgress.value * dragFade).coerceIn(0f, 1f)
+                                }
+                            } else {
+                                Modifier
+                            }
                         )
+                        .background(Color.Black)
                 )
             }
 
-            val detailsTopOffsetPx = statusBarTopPx + portraitVideoHeightPx + currentDragY.roundToInt()
             val detailsHeightPx = (screenHeightPx - statusBarTopPx - portraitVideoHeightPx)
                 .coerceAtLeast(0)
-            val detailsAlpha = (1f - expandedDragProgress * 1.45f).coerceIn(0f, 1f)
 
-            if (detailsHeightPx > 0 && detailsAlpha > 0.01f) {
+            if (detailsHeightPx > 0) {
                 PortraitVideoDetailsSection(
                     uiState = uiState,
                     commentsState = commentsState,
@@ -628,12 +690,18 @@ fun NativePlayerContent(
                     onOpenCommentsSheet = onOpenCommentsSheet,
                     onSelectRelatedVideo = onSelectRelatedVideo,
                     modifier = Modifier
-                        .offset { IntOffset(0, detailsTopOffsetPx) }
+                        .offset { IntOffset(0, statusBarTopPx + portraitVideoHeightPx) }
                         .fillMaxWidth()
                         .height(with(density) { detailsHeightPx.toDp() })
                         .then(
-                            if (isActivelyDraggedDown) {
-                                Modifier.graphicsLayer { alpha = detailsAlpha }
+                            if (needsExpandTransform) {
+                                Modifier.graphicsLayer {
+                                    val entranceOffset = (1f - expandProgress.value) * expandEntranceTravelPx
+                                    translationY = entranceOffset + expandedDragOffsetY.value
+                                    val dragAlpha = (1f - (expandedDragOffsetY.value / collapseRangePx) * 1.45f)
+                                        .coerceIn(0f, 1f)
+                                    alpha = (expandProgress.value * dragAlpha).coerceIn(0f, 1f)
+                                }
                             } else {
                                 Modifier
                             }
@@ -642,47 +710,66 @@ fun NativePlayerContent(
             }
         }
 
-        // Layer 2: MiniPlayerBar docked directly above YouTube's bottom navigation bar (leaves WebView touch-through!)
+        // Layer 2: MiniPlayerBar docked smoothly above YouTube's bottom navigation bar
         if (isMiniActive) {
-            val miniDockTopY = (screenHeightPx - miniDockBottomOffsetPx - miniBarTotalPx + currentMiniDragY.roundToInt())
-                .coerceAtLeast(0)
-            MiniPlayerBar(
-                uiState = uiState,
-                progressFlow = progressFlow,
-                miniDragState = miniDraggableState,
-                onDragStopped = { velocity ->
-                    coroutineScope.launch { handleMiniDragStop(velocity) }
-                },
-                onExpand = onExpandFromMini,
-                onTogglePlayPause = onTogglePlayPause,
-                onClose = onClosePlayer,
+            Box(
                 modifier = Modifier
-                    .offset { IntOffset(0, miniDockTopY) }
+                    .offset {
+                        val bottomPx = navBarBottomPx + animatedBottomBarDpState.value.roundToPx()
+                        IntOffset(0, (screenHeightPx - bottomPx - miniBarTotalPx).coerceAtLeast(0))
+                    }
+                    .then(
+                        if (isMiniDragging) {
+                            Modifier.graphicsLayer { translationY = miniDragOffsetY.value }
+                        } else {
+                            Modifier
+                        }
+                    )
                     .fillMaxWidth()
-            )
+            ) {
+                AnimatedVisibility(
+                    visibleState = miniBarVisibleState,
+                    enter = slideInVertically(
+                        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
+                    ) { it } + fadeIn(animationSpec = tween(durationMillis = 180)),
+                    exit = slideOutVertically(
+                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
+                    ) { it } + fadeOut(animationSpec = tween(durationMillis = 160))
+                ) {
+                    MiniPlayerBar(
+                        uiState = uiState,
+                        progressFlow = progressFlow,
+                        isInteractive = !isClosingMini,
+                        miniDragState = miniDraggableState,
+                        onDragStopped = { velocity ->
+                            coroutineScope.launch { handleMiniDragStop(velocity) }
+                        },
+                        onExpand = onExpandFromMini,
+                        onTogglePlayPause = onTogglePlayPause,
+                        onClose = onClosePlayer,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
         }
 
         // Layer 3: Single persistent Media3 PlayerView slot across Expanded, Mini, Landscape, and PiP
+        // Zero alpha and zero leftover graphicsLayer when settled so SurfaceView never flickers.
         val slotWidthPx: Int
         val slotHeightPx: Int
-        val slotOffsetY: Int
 
         when {
             effectiveFullscreen -> {
                 slotWidthPx = screenWidthPx
                 slotHeightPx = screenHeightPx
-                slotOffsetY = 0
             }
             isMiniActive -> {
                 slotWidthPx = miniVideoWidthPx
                 slotHeightPx = miniVideoHeightPx
-                slotOffsetY = (screenHeightPx - miniDockBottomOffsetPx - miniDividerHeightPx - miniVideoHeightPx + currentMiniDragY.roundToInt())
-                    .coerceAtLeast(0)
             }
             else -> {
                 slotWidthPx = screenWidthPx
                 slotHeightPx = portraitVideoHeightPx
-                slotOffsetY = statusBarTopPx + currentDragY.roundToInt()
             }
         }
 
@@ -696,10 +783,33 @@ fun NativePlayerContent(
         Box(
             modifier = Modifier
                 .then(
-                    if (slotOffsetY != 0) {
-                        Modifier.offset { IntOffset(0, slotOffsetY) }
-                    } else {
-                        Modifier
+                    when {
+                        effectiveFullscreen -> Modifier
+                        isMiniActive -> Modifier.offset {
+                            val bottomPx = navBarBottomPx + animatedBottomBarDpState.value.roundToPx()
+                            IntOffset(
+                                0,
+                                (screenHeightPx - bottomPx - miniDividerHeightPx - miniVideoHeightPx)
+                                    .coerceAtLeast(0)
+                            )
+                        }
+                        statusBarTopPx != 0 -> Modifier.offset { IntOffset(0, statusBarTopPx) }
+                        else -> Modifier
+                    }
+                )
+                .then(
+                    when {
+                        needsExpandTransform -> Modifier.graphicsLayer {
+                            val entranceOffset = (1f - expandProgress.value) * expandEntranceTravelPx
+                            translationY = entranceOffset + expandedDragOffsetY.value
+                        }
+                        needsMiniTransform -> Modifier.graphicsLayer {
+                            val slideOffset =
+                                ((1f - miniEnterProgress.value) + miniDismissProgress.value) *
+                                    miniSlideHideDistancePx
+                            translationY = miniDragOffsetY.value + slideOffset
+                        }
+                        else -> Modifier
                     }
                 )
                 .size(
@@ -751,11 +861,13 @@ fun NativePlayerContent(
                         .draggable(
                             state = miniDraggableState,
                             orientation = Orientation.Vertical,
+                            enabled = !isClosingMini,
                             onDragStopped = { velocity ->
                                 coroutineScope.launch { handleMiniDragStop(velocity) }
                             }
                         )
                         .clickable(
+                            enabled = !isClosingMini,
                             role = Role.Button,
                             onClick = onExpandFromMini
                         ),
@@ -826,8 +938,12 @@ fun NativePlayerContent(
 
             AnimatedVisibility(
                 visible = showInteractiveControls,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(
+                    animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)
+                ),
+                exit = fadeOut(
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
+                ),
                 modifier = Modifier.fillMaxSize()
             ) {
                 YouTubeControlsOverlay(
@@ -900,7 +1016,14 @@ private fun YouTubeControlsOverlay(
     }
 
     Box(modifier = overlayModifier) {
-        // Top Bar: Down arrow left (+ Title/Channel in Fullscreen), Speed / PiP / Settings right
+        val topLeftInteraction = remember { MutableInteractionSource() }
+        val headphonesInteraction = remember { MutableInteractionSource() }
+        val speedInteraction = remember { MutableInteractionSource() }
+        val pipInteraction = remember { MutableInteractionSource() }
+        val settingsInteraction = remember { MutableInteractionSource() }
+        val playInteraction = remember { MutableInteractionSource() }
+
+        // Top Bar: Down arrow left (+ Title/Channel in Fullscreen), Headphones / Speed / PiP / Settings right
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -910,7 +1033,10 @@ private fun YouTubeControlsOverlay(
         ) {
             IconButton(
                 onClick = onTopLeftAction,
-                modifier = Modifier.size(48.dp)
+                interactionSource = topLeftInteraction,
+                modifier = Modifier
+                    .size(48.dp)
+                    .pressScale(topLeftInteraction)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.KeyboardArrowDown,
@@ -954,7 +1080,10 @@ private fun YouTubeControlsOverlay(
 
             IconButton(
                 onClick = onEnterBackgroundAudioMode,
-                modifier = Modifier.size(44.dp)
+                interactionSource = headphonesInteraction,
+                modifier = Modifier
+                    .size(44.dp)
+                    .pressScale(headphonesInteraction)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Headphones,
@@ -968,8 +1097,14 @@ private fun YouTubeControlsOverlay(
             Box(
                 modifier = Modifier
                     .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                    .pressScale(speedInteraction)
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button, onClick = onOpenSpeedSheet)
+                    .clickable(
+                        interactionSource = speedInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = onOpenSpeedSheet
+                    )
                     .padding(horizontal = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -990,7 +1125,10 @@ private fun YouTubeControlsOverlay(
 
             IconButton(
                 onClick = onEnterPip,
-                modifier = Modifier.size(44.dp)
+                interactionSource = pipInteraction,
+                modifier = Modifier
+                    .size(44.dp)
+                    .pressScale(pipInteraction)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.PictureInPictureAlt,
@@ -1002,7 +1140,10 @@ private fun YouTubeControlsOverlay(
 
             IconButton(
                 onClick = onOpenSettingsSheet,
-                modifier = Modifier.size(44.dp)
+                interactionSource = settingsInteraction,
+                modifier = Modifier
+                    .size(44.dp)
+                    .pressScale(settingsInteraction)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Settings,
@@ -1013,35 +1154,26 @@ private fun YouTubeControlsOverlay(
             }
         }
 
-        // Center semi-transparent dark Play/Pause button (56.dp, crisp white icon)
+        // Center semi-transparent dark Play/Pause button (56.dp, animated Play <-> Pause morph + press scale)
         Surface(
             onClick = onTogglePlayPause,
+            interactionSource = playInteraction,
             color = Color.Black.copy(alpha = 0.45f),
             contentColor = Color.White,
             shape = CircleShape,
             modifier = Modifier
                 .size(56.dp)
+                .pressScale(playInteraction)
                 .align(Alignment.Center)
         ) {
             Box(contentAlignment = Alignment.Center) {
-                if (uiState.isBuffering) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(26.dp)
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (uiState.isPlaying) {
-                            Icons.Rounded.Pause
-                        } else {
-                            Icons.Rounded.PlayArrow
-                        },
-                        contentDescription = if (uiState.isPlaying) "Tạm dừng" else "Phát",
-                        tint = Color.White,
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
+                PlayPauseAnimatedIcon(
+                    isPlaying = uiState.isPlaying,
+                    isBuffering = uiState.isBuffering,
+                    iconSize = 32.dp,
+                    spinnerSize = 26.dp,
+                    spinnerStrokeWidth = 2.5.dp
+                )
             }
         }
 
@@ -1141,9 +1273,13 @@ private fun PlayerProgressSection(
                 )
             }
 
+            val fullscreenInteraction = remember { MutableInteractionSource() }
             IconButton(
                 onClick = onToggleOrientation,
-                modifier = Modifier.size(44.dp)
+                interactionSource = fullscreenInteraction,
+                modifier = Modifier
+                    .size(44.dp)
+                    .pressScale(fullscreenInteraction)
             ) {
                 Icon(
                     imageVector = if (isFullscreen) {
@@ -1197,12 +1333,20 @@ private fun YouTubeSeekBar(
     onScrubCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val trackHeight by animateDpAsState(
+    val trackHeightState = animateDpAsState(
         targetValue = if (isScrubbing) 5.dp else 3.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
         label = "seekbar_track_height"
     )
-    val thumbDiameter by animateDpAsState(
-        targetValue = if (isScrubbing) 14.dp else 12.dp,
+    val thumbDiameterState = animateDpAsState(
+        targetValue = if (isScrubbing) 15.dp else 10.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
         label = "seekbar_thumb_diameter"
     )
 
@@ -1222,7 +1366,7 @@ private fun YouTubeSeekBar(
                 )
             }
             .pointerInput(Unit) {
-                val horizontalInsetPx = 7.dp.toPx()
+                val horizontalInsetPx = 8.dp.toPx()
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val durationMs = latestDurationMs
@@ -1265,11 +1409,11 @@ private fun YouTubeSeekBar(
                 }
             }
     ) {
-        val horizontalInset = 7.dp.toPx()
+        val horizontalInset = 8.dp.toPx()
         val trackWidth = (size.width - horizontalInset * 2f).coerceAtLeast(1f)
-        val trackH = trackHeight.toPx()
-        val thumbRadius = thumbDiameter.toPx() / 2f
-        val centerY = (size.height - 9.dp.toPx()).coerceAtLeast(thumbRadius + 1f)
+        val trackH = trackHeightState.value.toPx()
+        val thumbRadius = thumbDiameterState.value.toPx() / 2f
+        val centerY = (size.height - 9.dp.toPx()).coerceAtLeast(8.dp.toPx())
         val trackTop = centerY - trackH / 2f
         val radius = CornerRadius(trackH / 2f, trackH / 2f)
 
@@ -1323,6 +1467,7 @@ private fun YouTubeSeekBar(
 private fun MiniPlayerBar(
     uiState: PlayerUiState,
     progressFlow: StateFlow<PlaybackProgress>,
+    isInteractive: Boolean,
     miniDragState: androidx.compose.foundation.gestures.DraggableState,
     onDragStopped: (Float) -> Unit,
     onExpand: () -> Unit,
@@ -1346,6 +1491,9 @@ private fun MiniPlayerBar(
             Spacer(modifier = Modifier.width(MINI_VIDEO_WIDTH))
 
             // Center title/channel + right Play/Pause & Close buttons
+            val miniPlayInteraction = remember { MutableInteractionSource() }
+            val miniCloseInteraction = remember { MutableInteractionSource() }
+
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -1354,9 +1502,14 @@ private fun MiniPlayerBar(
                     .draggable(
                         state = miniDragState,
                         orientation = Orientation.Vertical,
+                        enabled = isInteractive,
                         onDragStopped = { velocity -> onDragStopped(velocity) }
                     )
-                    .clickable(role = Role.Button, onClick = onExpand)
+                    .clickable(
+                        enabled = isInteractive,
+                        role = Role.Button,
+                        onClick = onExpand
+                    )
                     .padding(start = 12.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -1386,31 +1539,28 @@ private fun MiniPlayerBar(
 
                 IconButton(
                     onClick = onTogglePlayPause,
-                    modifier = Modifier.size(48.dp)
+                    enabled = isInteractive,
+                    interactionSource = miniPlayInteraction,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .pressScale(miniPlayInteraction)
                 ) {
-                    if (uiState.isLoadingStreams) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (uiState.isPlaying) {
-                                Icons.Rounded.Pause
-                            } else {
-                                Icons.Rounded.PlayArrow
-                            },
-                            contentDescription = if (uiState.isPlaying) "Tạm dừng" else "Phát",
-                            tint = Color.White,
-                            modifier = Modifier.size(26.dp)
-                        )
-                    }
+                    PlayPauseAnimatedIcon(
+                        isPlaying = uiState.isPlaying,
+                        isBuffering = uiState.isLoadingStreams,
+                        iconSize = 26.dp,
+                        spinnerSize = 20.dp,
+                        spinnerStrokeWidth = 2.dp
+                    )
                 }
 
                 IconButton(
                     onClick = onClose,
-                    modifier = Modifier.size(48.dp)
+                    enabled = isInteractive,
+                    interactionSource = miniCloseInteraction,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .pressScale(miniCloseInteraction)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -1476,76 +1626,162 @@ private fun DoubleTapSeekVisualOverlay(
     feedback: DoubleTapSeekFeedback?,
     modifier: Modifier = Modifier
 ) {
+    var renderedFeedback by remember { mutableStateOf<DoubleTapSeekFeedback?>(null) }
+    if (feedback != null) {
+        renderedFeedback = feedback
+    }
+
     Box(modifier = modifier) {
-        AnimatedVisibility(
+        DoubleTapSeekHalfRipple(
             visible = feedback?.direction == SeekDirection.BACKWARD,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            isForward = false,
+            totalSeconds = renderedFeedback?.takeIf { it.direction == SeekDirection.BACKWARD }
+                ?.totalSeconds ?: SEEK_STEP_SECONDS,
+            token = renderedFeedback?.takeIf { it.direction == SeekDirection.BACKWARD }
+                ?.token ?: 0L,
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .fillMaxWidth(0.45f)
+                .fillMaxWidth(0.46f)
                 .fillMaxHeight()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(topEndPercent = 50, bottomEndPercent = 50))
-                    .background(Color.White.copy(alpha = 0.20f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FastRewind,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Text(
-                        text = "« ${feedback?.totalSeconds ?: SEEK_STEP_SECONDS} giây",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White
-                    )
-                }
+        )
+
+        DoubleTapSeekHalfRipple(
+            visible = feedback?.direction == SeekDirection.FORWARD,
+            isForward = true,
+            totalSeconds = renderedFeedback?.takeIf { it.direction == SeekDirection.FORWARD }
+                ?.totalSeconds ?: SEEK_STEP_SECONDS,
+            token = renderedFeedback?.takeIf { it.direction == SeekDirection.FORWARD }
+                ?.token ?: 0L,
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxWidth(0.46f)
+                .fillMaxHeight()
+        )
+    }
+}
+
+@Composable
+private fun DoubleTapSeekHalfRipple(
+    visible: Boolean,
+    isForward: Boolean,
+    totalSeconds: Int,
+    token: Long,
+    modifier: Modifier = Modifier
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(animationSpec = tween(durationMillis = 120)),
+        exit = fadeOut(animationSpec = tween(durationMillis = 240)),
+        modifier = modifier
+    ) {
+        var activeArrowStep by remember { mutableIntStateOf(0) }
+        val arcExpand = remember { Animatable(0.82f) }
+        val labelScale = remember { Animatable(1f) }
+
+        LaunchedEffect(token) {
+            arcExpand.snapTo(0.82f)
+            arcExpand.animateTo(
+                targetValue = 1.0f,
+                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
+            )
+        }
+
+        LaunchedEffect(token) {
+            labelScale.snapTo(1.22f)
+            labelScale.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium
+                )
+            )
+        }
+
+        LaunchedEffect(token, isForward) {
+            activeArrowStep = 0
+            while (true) {
+                delay(125L)
+                activeArrowStep = (activeArrowStep + 1) % 3
             }
         }
 
-        AnimatedVisibility(
-            visible = feedback?.direction == SeekDirection.FORWARD,
-            enter = fadeIn(),
-            exit = fadeOut(),
+        val clipShape = if (isForward) {
+            RoundedCornerShape(topStartPercent = 50, bottomStartPercent = 50)
+        } else {
+            RoundedCornerShape(topEndPercent = 50, bottomEndPercent = 50)
+        }
+
+        Box(
             modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxWidth(0.45f)
-                .fillMaxHeight()
+                .fillMaxSize()
+                .clip(clipShape),
+            contentAlignment = Alignment.Center
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(topStartPercent = 50, bottomStartPercent = 50))
-                    .background(Color.White.copy(alpha = 0.20f)),
-                contentAlignment = Alignment.Center
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val progress = arcExpand.value
+                val edgeCenterX = if (isForward) size.width * 1.08f else -size.width * 0.08f
+                val centerY = size.height * 0.5f
+                val maxRadius = maxOf(size.width, size.height * 0.72f) * (0.88f + 0.16f * progress)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.24f),
+                            Color.White.copy(alpha = 0.12f),
+                            Color.Transparent
+                        ),
+                        center = Offset(edgeCenterX, centerY),
+                        radius = maxRadius
+                    ),
+                    radius = maxRadius,
+                    center = Offset(edgeCenterX, centerY)
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy((-10).dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FastForward,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Text(
-                        text = "${feedback?.totalSeconds ?: SEEK_STEP_SECONDS} giây »",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White
-                    )
+                    for (i in 0 until 3) {
+                        val highlighted = if (isForward) {
+                            i == activeArrowStep
+                        } else {
+                            (2 - i) == activeArrowStep
+                        }
+                        val arrowAlphaState = animateFloatAsState(
+                            targetValue = if (highlighted) 1.0f else 0.30f,
+                            animationSpec = tween(durationMillis = 100),
+                            label = "seek_arrow_alpha_$i"
+                        )
+                        Icon(
+                            imageVector = if (isForward) {
+                                Icons.Rounded.ChevronRight
+                            } else {
+                                Icons.Rounded.ChevronLeft
+                            },
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier
+                                .size(26.dp)
+                                .graphicsLayer { alpha = arrowAlphaState.value }
+                        )
+                    }
                 }
+
+                Text(
+                    text = if (isForward) "+$totalSeconds giây" else "-$totalSeconds giây",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    modifier = Modifier.graphicsLayer {
+                        val s = labelScale.value
+                        scaleX = s
+                        scaleY = s
+                    }
+                )
             }
         }
     }
@@ -1564,10 +1800,14 @@ private fun PortraitVideoDetailsSection(
     val listState = rememberLazyListState()
 
     LaunchedEffect(uiState.videoId) {
-        if (uiState.videoId.isNotBlank()) {
-            listState.scrollToItem(0)
+        if (uiState.videoId.isNotBlank() &&
+            (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)
+        ) {
+            listState.animateScrollToItem(0)
         }
     }
+
+    val latestStateSnapshot by rememberUpdatedState(uiState)
 
     LazyColumn(
         state = listState,
@@ -1576,101 +1816,145 @@ private fun PortraitVideoDetailsSection(
             .background(PlayerSurfaceBackground)
             .navigationBarsPadding()
     ) {
-        item(key = "video_header") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggleDescription)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = uiState.title.ifBlank { "Đang tải video..." },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        maxLines = if (isDescriptionExpanded) Int.MAX_VALUE else 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Icon(
-                        imageVector = if (isDescriptionExpanded) {
-                            Icons.Rounded.ExpandLess
-                        } else {
-                            Icons.Rounded.ExpandMore
-                        },
-                        contentDescription = if (isDescriptionExpanded) "Thu gọn mô tả" else "Xem mô tả",
-                        tint = MutedMetadataColor,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-
-                val metadataLine = buildVideoMetaLine(
-                    viewCount = uiState.viewCount,
-                    uploadDateText = uiState.uploadDateText,
-                    qualityLabel = uiState.selectedQuality?.label,
-                    expanded = isDescriptionExpanded
-                )
-                if (metadataLine.isNotBlank()) {
-                    Text(
-                        text = metadataLine,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MutedMetadataColor
-                    )
-                }
-
-                AnimatedVisibility(visible = isDescriptionExpanded) {
-                    Surface(
-                        color = CardSurfaceColor,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                    ) {
-                        Text(
-                            text = uiState.description.ifBlank { "Video này không có mô tả." },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.86f),
-                            modifier = Modifier.padding(12.dp)
-                        )
+        item(key = "video_overview") {
+            Crossfade(
+                targetState = uiState.videoId,
+                animationSpec = tween(durationMillis = 200),
+                label = "video_info_crossfade"
+            ) { targetVideoId ->
+                val stateCache = remember(targetVideoId) {
+                    object {
+                        var snapshot: PlayerUiState = latestStateSnapshot
                     }
                 }
-            }
-        }
+                val state = if (targetVideoId == latestStateSnapshot.videoId) {
+                    stateCache.snapshot = latestStateSnapshot
+                    latestStateSnapshot
+                } else {
+                    stateCache.snapshot
+                }
+                val isInitialMetaSkeleton = state.isLoadingStreams && state.uploaderName.isBlank()
 
-        if (uiState.uploaderName.isNotBlank()) {
-            item(key = "channel_bar") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    ChannelAvatar(
-                        avatarUrl = uiState.uploaderAvatarUrl,
-                        uploaderName = uiState.uploaderName
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = uiState.uploaderName,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (isInitialMetaSkeleton) {
+                        VideoHeaderLoadingSkeleton()
+                        ChannelBarLoadingSkeleton()
+                    } else {
+                        val chevronRotationState = animateFloatAsState(
+                            targetValue = if (isDescriptionExpanded) 180f else 0f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            ),
+                            label = "description_chevron_rotation"
                         )
-                        val subText = formatSubscriberCount(uiState.uploaderSubscriberCount)
-                        if (subText.isNotBlank()) {
-                            Text(
-                                text = subText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MutedMetadataColor
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateContentSize(
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    )
+                                )
+                                .clickable(onClick = onToggleDescription)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = state.title.ifBlank { "Đang tải video..." },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = if (isDescriptionExpanded) Int.MAX_VALUE else 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.ExpandMore,
+                                    contentDescription = if (isDescriptionExpanded) {
+                                        "Thu gọn mô tả"
+                                    } else {
+                                        "Xem mô tả"
+                                    },
+                                    tint = MutedMetadataColor,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .graphicsLayer { rotationZ = chevronRotationState.value }
+                                )
+                            }
+
+                            val metadataLine = buildVideoMetaLine(
+                                viewCount = state.viewCount,
+                                uploadDateText = state.uploadDateText,
+                                qualityLabel = state.selectedQuality?.label,
+                                expanded = isDescriptionExpanded
                             )
+                            if (metadataLine.isNotBlank()) {
+                                Text(
+                                    text = metadataLine,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MutedMetadataColor
+                                )
+                            }
+
+                            AnimatedVisibility(
+                                visible = isDescriptionExpanded,
+                                enter = fadeIn(tween(durationMillis = 180)),
+                                exit = fadeOut(tween(durationMillis = 120))
+                            ) {
+                                Surface(
+                                    color = CardSurfaceColor,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 8.dp)
+                                ) {
+                                    Text(
+                                        text = state.description.ifBlank { "Video này không có mô tả." },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.86f),
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (state.uploaderName.isNotBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                ChannelAvatar(
+                                    avatarUrl = state.uploaderAvatarUrl,
+                                    uploaderName = state.uploaderName
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = state.uploaderName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val subText = formatSubscriberCount(state.uploaderSubscriberCount)
+                                    if (subText.isNotBlank()) {
+                                        Text(
+                                            text = subText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MutedMetadataColor
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1680,6 +1964,7 @@ private fun PortraitVideoDetailsSection(
         item(key = "comments_preview") {
             CommentsPreviewCard(
                 commentsState = commentsState,
+                isStreamLoading = uiState.isLoadingStreams,
                 onClick = onOpenCommentsSheet,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1702,24 +1987,7 @@ private fun PortraitVideoDetailsSection(
 
         if (uiState.isLoadingStreams && uiState.relatedVideos.isEmpty()) {
             item(key = "related_loading") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    CircularProgressIndicator(
-                        color = PlayerAccentRed,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = "Đang tải video đề xuất...",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MutedMetadataColor
-                    )
-                }
+                RelatedVideosLoadingSkeleton(count = 3)
             }
         } else if (uiState.relatedVideos.isEmpty()) {
             item(key = "related_empty") {
@@ -1747,6 +2015,7 @@ private fun PortraitVideoDetailsSection(
 @Composable
 private fun CommentsPreviewCard(
     commentsState: CommentsUiState,
+    isStreamLoading: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1802,22 +2071,9 @@ private fun CommentsPreviewCard(
                     )
                 }
 
-                commentsState.isLoadingInitial -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        CircularProgressIndicator(
-                            color = PlayerAccentRed,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Đang tải bình luận...",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MutedMetadataColor
-                        )
-                    }
+                commentsState.isLoadingInitial ||
+                    (isStreamLoading && commentsState.comments.isEmpty()) -> {
+                    CommentsPreviewLoadingSkeleton()
                 }
 
                 commentsState.comments.isNotEmpty() -> {
@@ -2127,6 +2383,64 @@ private fun CompactVideoErrorOverlay(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PlayPauseAnimatedIcon(
+    isPlaying: Boolean,
+    isBuffering: Boolean,
+    iconSize: Dp,
+    spinnerSize: Dp,
+    spinnerStrokeWidth: Dp
+) {
+    AnimatedContent(
+        targetState = Pair(isBuffering, isPlaying),
+        transitionSpec = {
+            (fadeIn(tween(durationMillis = 140)) +
+                scaleIn(initialScale = 0.8f, animationSpec = tween(durationMillis = 140)))
+                .togetherWith(
+                    fadeOut(tween(durationMillis = 140)) +
+                        scaleOut(targetScale = 0.8f, animationSpec = tween(durationMillis = 140))
+                )
+        },
+        label = "play_pause_glyph_transition"
+    ) { (buffering, playing) ->
+        if (buffering) {
+            CircularProgressIndicator(
+                color = Color.White,
+                strokeWidth = spinnerStrokeWidth,
+                modifier = Modifier.size(spinnerSize)
+            )
+        } else {
+            Icon(
+                imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                contentDescription = if (playing) "Tạm dừng" else "Phát",
+                tint = Color.White,
+                modifier = Modifier.size(iconSize)
+            )
+        }
+    }
+}
+
+@Composable
+private fun Modifier.pressScale(
+    interactionSource: MutableInteractionSource,
+    pressedScale: Float = 0.88f
+): Modifier {
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (isPressed) pressedScale else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "button_press_scale"
+    )
+    return graphicsLayer {
+        val s = scaleState.value
+        scaleX = s
+        scaleY = s
     }
 }
 

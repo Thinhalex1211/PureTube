@@ -15,10 +15,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -56,17 +58,48 @@ fun SpeedSelectorSheet(
         containerColor = SheetSurfaceColor,
         contentColor = Color.White
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 16.dp)
+        SpeedSelectorContent(
+            currentSpeed = currentSpeed,
+            onSelectSpeed = { speed ->
+                onSelectSpeed(speed)
+                onDismiss()
+            },
+            speeds = speeds
+        )
+    }
+}
+
+@Composable
+internal fun SpeedSelectorContent(
+    currentSpeed: Float,
+    onSelectSpeed: (Float) -> Unit,
+    speeds: List<Float> = PlayerManager.SUPPORTED_SPEEDS,
+    onBack: (() -> Unit)? = null
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 16.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(bottom = 12.dp, start = 4.dp, end = 4.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(bottom = 12.dp, start = 4.dp, end = 4.dp)
-            ) {
+            if (onBack != null) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Quay lại",
+                        tint = Color.White
+                    )
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+            } else {
                 Icon(
                     imageVector = Icons.Rounded.Speed,
                     contentDescription = null,
@@ -74,35 +107,32 @@ fun SpeedSelectorSheet(
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(modifier = Modifier.width(10.dp))
-                Column {
-                    Text(
-                        text = "Tốc độ phát",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White
-                    )
-                    Text(
-                        text = "Giữ ổn định cao độ giọng nói từ 1x đến 8x",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MutedTextColor
-                    )
-                }
             }
+            Column {
+                Text(
+                    text = "Tốc độ phát",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White
+                )
+                Text(
+                    text = "Giữ ổn định cao độ giọng nói từ 1x đến 8x",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedTextColor
+                )
+            }
+        }
 
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                items(items = speeds, key = { it }) { speed ->
-                    val isSelected = abs(speed - currentSpeed) < 0.05f
-                    SpeedOptionRow(
-                        speed = speed,
-                        isSelected = isSelected,
-                        onClick = {
-                            onSelectSpeed(speed)
-                            onDismiss()
-                        }
-                    )
-                }
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items(items = speeds, key = { it }) { speed ->
+                val isSelected = abs(speed - currentSpeed) < 0.05f
+                SpeedOptionRow(
+                    speed = speed,
+                    isSelected = isSelected,
+                    onClick = { onSelectSpeed(speed) }
+                )
             }
         }
     }

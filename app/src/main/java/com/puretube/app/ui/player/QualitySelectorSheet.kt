@@ -15,10 +15,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -56,17 +58,50 @@ fun QualitySelectorSheet(
         containerColor = QualitySheetSurfaceColor,
         contentColor = Color.White
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 16.dp)
+        QualitySelectorContent(
+            options = options,
+            selectedOption = selectedOption,
+            isLiveStream = isLiveStream,
+            onSelectQuality = { option ->
+                onSelectQuality(option)
+                onDismiss()
+            }
+        )
+    }
+}
+
+@Composable
+internal fun QualitySelectorContent(
+    options: List<VideoQualityOption>,
+    selectedOption: VideoQualityOption?,
+    isLiveStream: Boolean,
+    onSelectQuality: (VideoQualityOption) -> Unit,
+    onBack: (() -> Unit)? = null
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 16.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(bottom = 12.dp, start = 4.dp, end = 4.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(bottom = 12.dp, start = 4.dp, end = 4.dp)
-            ) {
+            if (onBack != null) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Quay lại",
+                        tint = Color.White
+                    )
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+            } else {
                 Icon(
                     imageVector = Icons.Rounded.HighQuality,
                     contentDescription = null,
@@ -74,53 +109,50 @@ fun QualitySelectorSheet(
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(modifier = Modifier.width(10.dp))
-                Column {
-                    Text(
-                        text = "Chất lượng video",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White
-                    )
-                    Text(
-                        text = "Giữ nguyên mốc thời gian và tốc độ khi chuyển",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = QualityMutedTextColor
-                    )
-                }
             }
+            Column {
+                Text(
+                    text = "Chất lượng video",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White
+                )
+                Text(
+                    text = "Giữ nguyên mốc thời gian và tốc độ khi chuyển",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = QualityMutedTextColor
+                )
+            }
+        }
 
-            if (options.isEmpty()) {
-                Surface(
-                    color = Color.White.copy(alpha = 0.05f),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = if (isLiveStream) {
-                            "Luồng phát trực tiếp đang tự động điều chỉnh chất lượng (HLS)."
-                        } else {
-                            "Không có tùy chọn độ phân giải khác cho video này."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = QualityMutedTextColor,
-                        modifier = Modifier.padding(16.dp)
+        if (options.isEmpty()) {
+            Surface(
+                color = Color.White.copy(alpha = 0.05f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = if (isLiveStream) {
+                        "Luồng phát trực tiếp đang tự động điều chỉnh chất lượng (HLS)."
+                    } else {
+                        "Không có tùy chọn độ phân giải khác cho video này."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = QualityMutedTextColor,
+                    modifier = Modifier.padding(16.dp)
+                )
+            }
+        } else {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(items = options, key = { it.id }) { option ->
+                    val isSelected = option.id == selectedOption?.id
+                    QualityOptionRow(
+                        option = option,
+                        isSelected = isSelected,
+                        onClick = { onSelectQuality(option) }
                     )
-                }
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    items(items = options, key = { it.id }) { option ->
-                        val isSelected = option.id == selectedOption?.id
-                        QualityOptionRow(
-                            option = option,
-                            isSelected = isSelected,
-                            onClick = {
-                                onSelectQuality(option)
-                                onDismiss()
-                            }
-                        )
-                    }
                 }
             }
         }

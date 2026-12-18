@@ -33,6 +33,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.puretube.app.data.adblock.PureTubePreferences
 import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.player.PlayerManager
@@ -41,7 +42,10 @@ import com.puretube.app.ui.browser.YouTubeWebViewController
 import com.puretube.app.ui.player.NativePlayerScreen
 import com.puretube.app.ui.player.PlayerDisplayMode
 import com.puretube.app.ui.splash.PureTubeSplashOverlay
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 
 /**
  * Single-activity host uniting PureTube's ad-filtered [YouTubeBrowserScreen],
@@ -55,9 +59,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var webViewController: YouTubeWebViewController
 
     private val playerMode = MutableStateFlow(PlayerDisplayMode.HIDDEN)
+    private val isClosingPlayer = MutableStateFlow(false)
     private val isInPipMode = MutableStateFlow(false)
     private val isLandscape = MutableStateFlow(false)
     private var skipAutoPipOnce: Boolean = false
+    private var closePlayerJob: Job? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -96,6 +102,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val mode by playerMode.collectAsStateWithLifecycle()
+            val closingMini by isClosingPlayer.collectAsStateWithLifecycle()
             val pipMode by isInPipMode.collectAsStateWithLifecycle()
             val landscape by isLandscape.collectAsStateWithLifecycle()
             val hideShorts by preferences.hideShorts.collectAsStateWithLifecycle()
@@ -114,9 +121,9 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            LaunchedEffect(mode, pipMode) {
+            LaunchedEffect(mode, pipMode, closingMini) {
                 webViewController.syncMiniPlayerPadding(
-                    isMiniMode = mode == PlayerDisplayMode.MINI && !pipMode
+                    isMiniMode = mode == PlayerDisplayMode.MINI && !pipMode && !closingMini
                 )
             }
 
@@ -154,6 +161,7 @@ class MainActivity : ComponentActivity() {
                             NativePlayerScreen(
                                 playerManager = playerManager,
                                 displayMode = mode,
+                                isClosingMini = closingMini,
                                 isInPipMode = pipMode,
                                 isLandscape = landscape,
                                 youtubeBottomBarHeightDp = bottomBarHeightCssPx.dp,
@@ -202,7 +210,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (skipAutoPipOnce || playerManager.isBackgroundAudioMode.value) {
+        if (skipAutoPipOnce || playerManager.isBackgroundAudioMode.value || isClosingPlayer.value) {
             return
         }
         val state = playerManager.uiState.value
@@ -216,6 +224,7 @@ class MainActivity : ComponentActivity() {
             !isInPictureInPictureMode &&
             !isInPipMode.value &&
             !playerManager.isBackgroundAudioMode.value &&
+            !isClosingPlayer.value &&
             playerMode.value != PlayerDisplayMode.HIDDEN
         ) {
             playerManager.pause()
@@ -241,6 +250,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openNativePlayer(videoIdOrUrl: String) {
+        closePlayerJob?.cancel()
+        isClosingPlayer.value = false
         webViewController.clearFallbackMode()
         webViewController.pauseWebVideos()
         webViewController.syncNativePlayerActive(true)
@@ -250,6 +261,8 @@ class MainActivity : ComponentActivity() {
 
     private fun minimizeToMiniPlayer() {
         if (playerMode.value != PlayerDisplayMode.EXPANDED) return
+        closePlayerJob?.cancel()
+        isClosingPlayer.value = false
         playerMode.value = PlayerDisplayMode.MINI
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         updateSystemBarsVisibility(immersive = false)
@@ -258,6 +271,8 @@ class MainActivity : ComponentActivity() {
 
     private fun expandMiniPlayer() {
         if (playerMode.value != PlayerDisplayMode.MINI) return
+        closePlayerJob?.cancel()
+        isClosingPlayer.value = false
         webViewController.clearFallbackMode()
         webViewController.pauseWebVideos()
         webViewController.syncNativePlayerActive(true)
@@ -265,15 +280,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun closeNativePlayer() {
-        playerManager.stopPlayback()
-        playerMode.value = PlayerDisplayMode.HIDDEN
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        updateSystemBarsVisibility(immersive = false)
-        webViewController.syncNativePlayerActive(false)
+        if (playerMode.value == PlayerDisplayMode.HIDDEN || isClosingPlayer.value) return
+        closePlayerJob?.cancel()
+        if (playerMode.value != PlayerDisplayMode.MINI) {
+            playerManager.stopPlayback()
+            playerMode.value = PlayerDisplayMode.HIDDEN
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            updateSystemBarsVisibility(immersive = false)
+            webViewController.syncNativePlayerActive(false)
+            return
+        }
+
+        // Pause audio immediately while MiniPlayer slides smoothly out off-screen
+        playerManager.pause()
+        isClosingPlayer.value = true
+        closePlayerJob = lifecycleScope.launch {
+            delay(MINI_CLOSE_ANIM_MS)
+            playerManager.stopPlayback()
+            playerMode.value = PlayerDisplayMode.HIDDEN
+            isClosingPlayer.value = false
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            updateSystemBarsVisibility(immersive = false)
+            webViewController.syncNativePlayerActive(false)
+        }
     }
 
     private fun stopNativePlayerForWebView() {
         if (playerMode.value == PlayerDisplayMode.HIDDEN) return
+        closePlayerJob?.cancel()
+        isClosingPlayer.value = false
         playerManager.stopPlayback()
         playerMode.value = PlayerDisplayMode.HIDDEN
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -284,6 +319,8 @@ class MainActivity : ComponentActivity() {
         val currentId = playerManager.uiState.value.videoId.ifBlank {
             StreamRepository.extractVideoId(watchUrl).orEmpty()
         }
+        closePlayerJob?.cancel()
+        isClosingPlayer.value = false
         playerManager.stopPlayback()
         playerMode.value = PlayerDisplayMode.HIDDEN
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -293,6 +330,10 @@ class MainActivity : ComponentActivity() {
         } else {
             webViewController.syncNativePlayerActive(false)
         }
+    }
+
+    companion object {
+        private const val MINI_CLOSE_ANIM_MS = 210L
     }
 
     private fun togglePlayerOrientation() {

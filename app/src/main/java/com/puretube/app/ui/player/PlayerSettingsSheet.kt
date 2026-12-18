@@ -1,5 +1,17 @@
 package com.puretube.app.ui.player
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -25,6 +37,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,22 +50,38 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.puretube.app.data.extractor.VideoQualityOption
+
+enum class PlayerSheetPage {
+    SETTINGS,
+    QUALITY,
+    SPEED
+}
 
 /**
- * YouTube-style Material 3 video settings sheet giving 1-tap access to quality,
- * playback speed (`1x..8x`), and WebView fallback mode.
+ * Unified YouTube-style Material 3 bottom sheet supporting smooth horizontal navigation
+ * between Video Settings, Quality, and Playback Speed (`1x..8x`) without closing/reopening
+ * overlapping modal sheets.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlayerSettingsSheet(
+    initialPage: PlayerSheetPage = PlayerSheetPage.SETTINGS,
+    qualityOptions: List<VideoQualityOption>,
+    selectedQuality: VideoQualityOption?,
+    isLiveStream: Boolean,
+    currentSpeed: Float,
     currentQualityLabel: String,
     currentSpeedLabel: String,
-    onOpenQuality: () -> Unit,
-    onOpenSpeed: () -> Unit,
+    onSelectQuality: (VideoQualityOption) -> Unit,
+    onSelectSpeed: (Float) -> Unit,
     onSwitchToWebView: () -> Unit,
+    onPageChanged: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var activePage by rememberSaveable(initialPage) { mutableStateOf(initialPage) }
+    val openedDirectlyToSubPage = initialPage != PlayerSheetPage.SETTINGS
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -57,46 +89,113 @@ fun PlayerSettingsSheet(
         containerColor = PlayerSettingsSheetSurface,
         contentColor = Color.White
     ) {
-        Column(
+        AnimatedContent(
+            targetState = activePage,
+            transitionSpec = {
+                val forward = targetState != PlayerSheetPage.SETTINGS
+                val enter = slideInHorizontally(
+                    animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing)
+                ) { width -> if (forward) width / 3 else -width / 3 } +
+                    fadeIn(animationSpec = tween(durationMillis = 170))
+                val exit = slideOutHorizontally(
+                    animationSpec = tween(durationMillis = 170, easing = FastOutSlowInEasing)
+                ) { width -> if (forward) -width / 3 else width / 3 } +
+                    fadeOut(animationSpec = tween(durationMillis = 130))
+                enter.togetherWith(exit).using(SizeTransform(clip = false))
+            },
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            PlayerSettingsOptionRow(
-                icon = Icons.Rounded.HighQuality,
-                title = "Chất lượng video",
-                trailingValue = currentQualityLabel,
-                subtitle = null,
-                onClick = {
-                    onDismiss()
-                    onOpenQuality()
-                }
-            )
+                .animateContentSize(
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                ),
+            label = "player_settings_sheet_nav"
+        ) { page ->
+            when (page) {
+                PlayerSheetPage.SETTINGS -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PlayerSettingsOptionRow(
+                            icon = Icons.Rounded.HighQuality,
+                            title = "Chất lượng video",
+                            trailingValue = currentQualityLabel,
+                            subtitle = null,
+                            onClick = {
+                                onPageChanged()
+                                activePage = PlayerSheetPage.QUALITY
+                            }
+                        )
 
-            PlayerSettingsOptionRow(
-                icon = Icons.Rounded.Speed,
-                title = "Tốc độ phát",
-                trailingValue = currentSpeedLabel,
-                subtitle = null,
-                onClick = {
-                    onDismiss()
-                    onOpenSpeed()
-                }
-            )
+                        PlayerSettingsOptionRow(
+                            icon = Icons.Rounded.Speed,
+                            title = "Tốc độ phát",
+                            trailingValue = currentSpeedLabel,
+                            subtitle = null,
+                            onClick = {
+                                onPageChanged()
+                                activePage = PlayerSheetPage.SPEED
+                            }
+                        )
 
-            PlayerSettingsOptionRow(
-                icon = Icons.Rounded.Public,
-                title = "Chuyển sang WebView (dự phòng)",
-                trailingValue = null,
-                subtitle = "Phát video hiện tại trực tiếp trên trình duyệt chặn quảng cáo",
-                onClick = {
-                    onDismiss()
-                    onSwitchToWebView()
+                        PlayerSettingsOptionRow(
+                            icon = Icons.Rounded.Public,
+                            title = "Chuyển sang WebView (dự phòng)",
+                            trailingValue = null,
+                            subtitle = "Phát video hiện tại trực tiếp trên trình duyệt chặn quảng cáo",
+                            onClick = {
+                                onDismiss()
+                                onSwitchToWebView()
+                            }
+                        )
+                    }
                 }
-            )
+
+                PlayerSheetPage.QUALITY -> {
+                    QualitySelectorContent(
+                        options = qualityOptions,
+                        selectedOption = selectedQuality,
+                        isLiveStream = isLiveStream,
+                        onSelectQuality = { option ->
+                            onSelectQuality(option)
+                            onDismiss()
+                        },
+                        onBack = if (openedDirectlyToSubPage) {
+                            null
+                        } else {
+                            {
+                                onPageChanged()
+                                activePage = PlayerSheetPage.SETTINGS
+                            }
+                        }
+                    )
+                }
+
+                PlayerSheetPage.SPEED -> {
+                    SpeedSelectorContent(
+                        currentSpeed = currentSpeed,
+                        onSelectSpeed = { speed ->
+                            onSelectSpeed(speed)
+                            onDismiss()
+                        },
+                        onBack = if (openedDirectlyToSubPage) {
+                            null
+                        } else {
+                            {
+                                onPageChanged()
+                                activePage = PlayerSheetPage.SETTINGS
+                            }
+                        }
+                    )
+                }
+            }
         }
     }
 }

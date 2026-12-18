@@ -1,5 +1,14 @@
 package com.puretube.app.ui.player
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,7 +18,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -22,7 +30,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Public
@@ -32,7 +39,6 @@ import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -54,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -200,23 +207,10 @@ fun CommentsBottomSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f),
-                        contentAlignment = Alignment.Center
+                            .weight(1f)
+                            .padding(top = 14.dp)
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                color = CommentsAccentRed,
-                                strokeWidth = 3.dp
-                            )
-                            Text(
-                                text = "Đang tải bình luận...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = CommentsMutedColor
-                            )
-                        }
+                        CommentsListLoadingSkeleton(count = 5)
                     }
                 }
 
@@ -294,17 +288,8 @@ fun CommentsBottomSheet(
 
                         if (state.isLoadingMore) {
                             item(key = "comments_loading_more") {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(16.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(
-                                        color = CommentsAccentRed,
-                                        strokeWidth = 2.5.dp,
-                                        modifier = Modifier.size(24.dp)
-                                    )
+                                Box(modifier = Modifier.padding(vertical = 12.dp)) {
+                                    CommentsListLoadingSkeleton(count = 2)
                                 }
                             }
                         }
@@ -333,6 +318,14 @@ private fun CommentThreadItem(
 
         val hasReplies = comment.replyCount > 0 || Page.isValid(comment.repliesPage)
         if (hasReplies) {
+            val replyChevronRotationState = animateFloatAsState(
+                targetValue = if (comment.isRepliesExpanded) 180f else 0f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                label = "reply_chevron_rotation"
+            )
             TextButton(
                 onClick = onToggleReplies,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
@@ -341,14 +334,12 @@ private fun CommentThreadItem(
                     .heightIn(min = 40.dp)
             ) {
                 Icon(
-                    imageVector = if (comment.isRepliesExpanded) {
-                        Icons.Rounded.ExpandLess
-                    } else {
-                        Icons.Rounded.ExpandMore
-                    },
+                    imageVector = Icons.Rounded.ExpandMore,
                     contentDescription = null,
                     tint = ReplyLinkBlue,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier
+                        .size(18.dp)
+                        .graphicsLayer { rotationZ = replyChevronRotationState.value }
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 val replyLabel = when {
@@ -364,7 +355,21 @@ private fun CommentThreadItem(
             }
         }
 
-        if (comment.isRepliesExpanded) {
+        AnimatedVisibility(
+            visible = comment.isRepliesExpanded,
+            enter = expandVertically(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            ) + fadeIn(animationSpec = tween(durationMillis = 180)),
+            exit = shrinkVertically(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            ) + fadeOut(animationSpec = tween(durationMillis = 140))
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -381,22 +386,10 @@ private fun CommentThreadItem(
                 }
 
                 if (comment.isLoadingReplies) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    CommentRepliesLoadingSkeleton(
+                        count = 2,
                         modifier = Modifier.padding(vertical = 4.dp)
-                    ) {
-                        CircularProgressIndicator(
-                            color = CommentsAccentRed,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Đang tải phản hồi...",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = CommentsMutedColor
-                        )
-                    }
+                    )
                 } else if (comment.repliesError != null) {
                     Text(
                         text = comment.repliesError,
