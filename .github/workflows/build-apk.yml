@@ -34,6 +34,22 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache CI debug keystore for direct upgrade installs
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: puretube-ci-debug-keystore-v1
+
+      - name: Restore fixed debug keystore from GitHub Secret (if set)
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.PURETUBE_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [[ -n "$DEBUG_KEYSTORE_B64" ]]; then
+            mkdir -p "$HOME/.android"
+            echo "$DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            echo "Restored fixed debug keystore from secret PURETUBE_DEBUG_KEYSTORE_B64."
+          fi
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 

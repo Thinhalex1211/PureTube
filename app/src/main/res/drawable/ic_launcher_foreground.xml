@@ -5,33 +5,36 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Rounded crimson video frame centered safely inside 66dp adaptive safe zone [21..87] -->
+    <!-- Prism squircle block strictly inside 62x62dp safe center [23..85] -->
     <path
-        android:pathData="M37.5,33H70.5A12.5,12.5 0 0 1 83,45.5V62.5A12.5,12.5 0 0 1 70.5,75H37.5A12.5,12.5 0 0 1 25,62.5V45.5A12.5,12.5 0 0 1 37.5,33Z">
+        android:pathData="M25,42C25,29 29,25 42,25L66,25C79,25 83,29 83,42L83,66C83,79 79,83 66,83L42,83C29,83 25,79 25,66Z">
         <aapt:attr name="android:fillColor">
             <gradient
                 android:endX="83"
-                android:endY="75"
+                android:endY="83"
                 android:startX="25"
-                android:startY="33"
+                android:startY="25"
                 android:type="linear">
                 <item
-                    android:color="#FFFF2442"
+                    android:color="#FF7C3AED"
                     android:offset="0.0" />
                 <item
-                    android:color="#FFD90429"
+                    android:color="#FFD91B5C"
+                    android:offset="0.5" />
+                <item
+                    android:color="#FFFF2A4B"
                     android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
 
-    <!-- Play triangle -->
+    <!-- Translucent top-left glass prism refraction facet -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M38.5,43.5L57,54L38.5,64.5Z" />
+        android:fillColor="#29FFFFFF"
+        android:pathData="M25,58L25,42C25,29 29,25 42,25L62,25Z" />
 
-    <!-- Speed forward chevron symbolizing 1x-8x playback -->
+    <!-- Optically centered soft-rounded white Play triangle -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M59,44L69.4,54L59,64L56,61L63.6,54L56,47Z" />
+        android:pathData="M45.0,44.1Q45.0,41.5 47.25,42.81L64.25,52.69Q66.5,54.0 64.25,55.31L47.25,65.19Q45.0,66.5 45.0,63.9Z" />
 </vector>

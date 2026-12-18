@@ -63,7 +63,10 @@ class MainActivity : ComponentActivity() {
     ) { /* Playback proceeds regardless; permission only controls notification visibility */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        val splashScreen = installSplashScreen()
+        splashScreen.setOnExitAnimationListener { splashScreenView ->
+            splashScreenView.remove()
+        }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
@@ -122,13 +125,13 @@ class MainActivity : ComponentActivity() {
 
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    primary = Color(0xFFFF2442),
-                    background = Color(0xFF0F0F0F),
+                    primary = Color(0xFFFF2A4B),
+                    background = Color(0xFF0B0A10),
                     surface = Color(0xFF121216)
                 )
             ) {
                 Surface(
-                    color = Color(0xFF0F0F0F),
+                    color = Color(0xFF0B0A10),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {

@@ -1,14 +1,9 @@
 package com.puretube.app.ui.splash
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,15 +11,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,16 +21,20 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.puretube.app.R
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -49,9 +42,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Layer-2 cold-launch splash overlay matching `#0F0F0F` seamlessly with the system splash screen.
- * Animates PureTube's logo, wordmark, and sleek progress bar, then fades/scales out once the
- * WebView renders its first frame (after a minimum 650ms reveal and capped at 2200ms).
+ * Minimalist 3-beat cinematic cold-launch overlay blending seamlessly from `#0B0A10`:
+ * - Dual overlapping Violet (`#7C3AED`) + Red (`#FF2A4B`) radial Prism glows
+ * - Beat 1 (`0ms -> 340ms`): `ic_puretube_prism_logo` scales `0.86f -> 1.0f`, alpha `0.6f -> 1.0f`
+ * - Beat 2 (`140ms -> 460ms`): `PureTube` slides up (`10.dp -> 0.dp`), fades in, tightens tracking (`4.sp -> 0.8.sp`)
+ * - Beat 3 (`>= 650ms`, capped at `1900ms`): zoom-forward `1.0f -> 1.16f` + `260ms` dissolve into YouTube Home
  */
 @Composable
 fun PureTubeSplashOverlay(
@@ -59,155 +54,212 @@ fun PureTubeSplashOverlay(
     onSplashFinished: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val visibleState = remember { MutableTransitionState(true) }
     val density = LocalDensity.current
 
-    val logoScale = remember { Animatable(0.82f) }
-    val logoAlpha = remember { Animatable(0f) }
-    val titleOffsetPx = remember { Animatable(with(density) { 16.dp.toPx() }) }
+    val logoScale = remember { Animatable(0.86f) }
+    val logoAlpha = remember { Animatable(0.60f) }
+    val titleOffsetPx = remember { Animatable(with(density) { 10.dp.toPx() }) }
     val titleAlpha = remember { Animatable(0f) }
+    val titleLetterSpacingSp = remember { Animatable(4.0f) }
+    val exitScale = remember { Animatable(1.0f) }
+    val overlayAlpha = remember { Animatable(1.0f) }
 
     LaunchedEffect(Unit) {
-        launch {
-            logoAlpha.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
-            )
-        }
+        // Beat 1: Logo & dual Prism glows emerge (0ms -> 340ms)
         launch {
             logoScale.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = 0.72f,
-                    stiffness = Spring.StiffnessMediumLow
-                )
+                targetValue = 1.0f,
+                animationSpec = tween(durationMillis = BEAT1_LOGO_MS, easing = FastOutSlowInEasing)
             )
         }
         launch {
-            delay(80L)
-            launch {
-                titleAlpha.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
-                )
-            }
-            launch {
-                titleOffsetPx.animateTo(
-                    targetValue = 0f,
-                    animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing)
-                )
+            logoAlpha.animateTo(
+                targetValue = 1.0f,
+                animationSpec = tween(durationMillis = BEAT1_LOGO_MS, easing = FastOutSlowInEasing)
+            )
+        }
+
+        // Beat 2: Brand wordmark slides up, fades in & settles tracking (140ms -> 460ms)
+        launch {
+            delay(BEAT2_DELAY_MS)
+            coroutineScope {
+                launch {
+                    titleOffsetPx.animateTo(
+                        targetValue = 0f,
+                        animationSpec = tween(
+                            durationMillis = BEAT2_DURATION_MS,
+                            easing = FastOutSlowInEasing
+                        )
+                    )
+                }
+                launch {
+                    titleAlpha.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(
+                            durationMillis = BEAT2_DURATION_MS,
+                            easing = FastOutSlowInEasing
+                        )
+                    )
+                }
+                launch {
+                    titleLetterSpacingSp.animateTo(
+                        targetValue = 0.8f,
+                        animationSpec = tween(
+                            durationMillis = BEAT2_DURATION_MS,
+                            easing = FastOutSlowInEasing
+                        )
+                    )
+                }
             }
         }
 
-        delay(MIN_SPLASH_DURATION_MS)
+        // Minimum showcase duration before checking WebView readiness
+        delay(MIN_HOLD_DURATION_MS)
         if (!isWebViewFirstFrameReady.value) {
-            withTimeoutOrNull(MAX_SPLASH_DURATION_MS - MIN_SPLASH_DURATION_MS) {
+            withTimeoutOrNull(MAX_HOLD_DURATION_MS - MIN_HOLD_DURATION_MS) {
                 isWebViewFirstFrameReady.first { it }
             }
         }
-        visibleState.targetState = false
+
+        // Beat 3: Forward cinematic zoom + seamless 260ms dissolve into WebView
+        coroutineScope {
+            launch {
+                exitScale.animateTo(
+                    targetValue = 1.16f,
+                    animationSpec = tween(
+                        durationMillis = EXIT_DISSOLVE_MS,
+                        easing = FastOutSlowInEasing
+                    )
+                )
+            }
+            launch {
+                overlayAlpha.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(
+                        durationMillis = EXIT_DISSOLVE_MS,
+                        easing = FastOutSlowInEasing
+                    )
+                )
+            }
+        }
+
+        onSplashFinished()
     }
 
-    LaunchedEffect(visibleState.isIdle, visibleState.currentState) {
-        if (visibleState.isIdle && !visibleState.currentState) {
-            onSplashFinished()
+    val brandWordmark = remember {
+        buildAnnotatedString {
+            withStyle(SpanStyle(color = WordmarkWhite)) {
+                append("Pure")
+            }
+            withStyle(
+                SpanStyle(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            WordmarkWhite,
+                            Color(0xFFFFA8BA)
+                        )
+                    )
+                )
+            ) {
+                append("Tube")
+            }
         }
     }
 
-    AnimatedVisibility(
-        visibleState = visibleState,
-        exit = fadeOut(animationSpec = tween(durationMillis = EXIT_ANIMATION_MS)) +
-            scaleOut(
-                targetScale = 1.06f,
-                animationSpec = tween(durationMillis = EXIT_ANIMATION_MS)
-            ),
-        modifier = modifier.fillMaxSize()
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = overlayAlpha.value }
+            .background(SplashBackdropColor)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(SplashBackgroundColor)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {}
-                )
+        Column(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(96.dp)
+                    .graphicsLayer {
+                        val combinedScale = logoScale.value * exitScale.value
+                        scaleX = combinedScale
+                        scaleY = combinedScale
+                    }
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.size(164.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer { alpha = logoAlpha.value }
-                            .background(
-                                Brush.radialGradient(
-                                    colors = listOf(
-                                        SplashBrandRed.copy(alpha = 0.24f),
-                                        SplashBrandRed.copy(alpha = 0.06f),
-                                        Color.Transparent
-                                    )
-                                )
-                            )
+                Canvas(modifier = Modifier.matchParentSize()) {
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    val glowRadius = 108.dp.toPx()
+                    val shift = 16.dp.toPx()
+
+                    val violetCenter = Offset(cx - shift, cy - shift)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                PrismVioletGlow.copy(alpha = 0.26f * logoAlpha.value),
+                                Color.Transparent
+                            ),
+                            center = violetCenter,
+                            radius = glowRadius
+                        ),
+                        radius = glowRadius,
+                        center = violetCenter
                     )
 
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_launcher_foreground),
-                        contentDescription = "PureTube",
-                        modifier = Modifier
-                            .size(124.dp)
-                            .graphicsLayer {
-                                scaleX = logoScale.value
-                                scaleY = logoScale.value
-                                alpha = logoAlpha.value
-                            }
+                    val redCenter = Offset(cx + shift, cy + shift)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                PrismRedGlow.copy(alpha = 0.22f * logoAlpha.value),
+                                Color.Transparent
+                            ),
+                            center = redCenter,
+                            radius = glowRadius
+                        ),
+                        radius = glowRadius,
+                        center = redCenter
                     )
                 }
 
-                Text(
-                    text = "PureTube",
-                    style = MaterialTheme.typography.headlineSmall.copy(
-                        fontSize = 26.sp,
-                        letterSpacing = 0.4.sp
-                    ),
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                    modifier = Modifier.graphicsLayer {
-                        translationY = titleOffsetPx.value
-                        alpha = titleAlpha.value
-                    }
+                // Prism artwork spans 58/108 of the 108dp vector viewport -> requiredSize(156.dp) renders ~84.dp Prism
+                Image(
+                    painter = painterResource(id = R.drawable.ic_puretube_prism_logo),
+                    contentDescription = "PureTube",
+                    modifier = Modifier
+                        .requiredSize(156.dp)
+                        .graphicsLayer { alpha = logoAlpha.value }
                 )
             }
 
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 52.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                LinearProgressIndicator(
-                    color = SplashBrandRed,
-                    trackColor = Color.White.copy(alpha = 0.14f),
-                    modifier = Modifier
-                        .width(140.dp)
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-            }
+            Text(
+                text = brandWordmark,
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    fontSize = 27.sp,
+                    letterSpacing = titleLetterSpacingSp.value.sp
+                ),
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.graphicsLayer {
+                    translationY = titleOffsetPx.value
+                    alpha = titleAlpha.value
+                }
+            )
         }
     }
 }
 
-private const val MIN_SPLASH_DURATION_MS = 650L
-private const val MAX_SPLASH_DURATION_MS = 2_200L
-private const val EXIT_ANIMATION_MS = 260
-private val SplashBackgroundColor = Color(0xFF0F0F0F)
-private val SplashBrandRed = Color(0xFFFF2442)
+private const val BEAT1_LOGO_MS = 340
+private const val BEAT2_DELAY_MS = 140L
+private const val BEAT2_DURATION_MS = 320
+private const val MIN_HOLD_DURATION_MS = 650L
+private const val MAX_HOLD_DURATION_MS = 1_900L
+private const val EXIT_DISSOLVE_MS = 260
+private val SplashBackdropColor = Color(0xFF0B0A10)
+private val PrismVioletGlow = Color(0xFF7C3AED)
+private val PrismRedGlow = Color(0xFFFF2A4B)
+private val WordmarkWhite = Color(0xFFF8FAFC)

@@ -465,7 +465,7 @@ private fun configureYouTubeWebView(
     cookieManager.setAcceptCookie(true)
     cookieManager.setAcceptThirdPartyCookies(webView, true)
 
-    webView.setBackgroundColor(AndroidColor.parseColor("#0F0F0F"))
+    webView.setBackgroundColor(AndroidColor.parseColor("#0B0A10"))
 
     webView.settings.apply {
         javaScriptEnabled = true
