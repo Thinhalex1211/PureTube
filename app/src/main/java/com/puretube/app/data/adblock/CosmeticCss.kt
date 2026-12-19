@@ -95,6 +95,45 @@ object CosmeticCss {
         }
     """
 
+    private const val YOUTUBE_TOPBAR_REMOVAL_CSS = """
+        :root,
+        body,
+        ytm-app {
+            --ytm-mobile-topbar-height: 0px !important;
+        }
+        ytm-mobile-topbar-renderer,
+        header.mobile-topbar-header,
+        .mobile-topbar-header-content,
+        .mobile-topbar-header {
+            display: none !important;
+            height: 0 !important;
+            min-height: 0 !important;
+            max-height: 0 !important;
+            visibility: hidden !important;
+            pointer-events: none !important;
+            overflow: hidden !important;
+        }
+        #app,
+        .page-container,
+        ytm-app,
+        ytm-app[has-mobile-topbar],
+        ytm-browse,
+        ytm-search,
+        #header-bar,
+        ytm-header-bar,
+        .sticky-player,
+        #player-container-id {
+            padding-top: 0 !important;
+            margin-top: 0 !important;
+        }
+        ytm-feed-filter-chip-bar-renderer,
+        .chip-bar-contents,
+        ytm-feed-filter-chip-bar-renderer .chip-bar-wrapper {
+            top: 0 !important;
+            margin-top: 0 !important;
+        }
+    """
+
     private const val MINI_PLAYER_SCROLL_PADDING_CSS = """
         ytm-browse,
         ytm-search,
@@ -119,6 +158,8 @@ object CosmeticCss {
     ): String {
         val css = buildString {
             append(BASE_AD_AND_UPSELL_CSS)
+            append('\n')
+            append(YOUTUBE_TOPBAR_REMOVAL_CSS)
             if (hideShorts) {
                 append('\n')
                 append(SHORTS_HIDING_CSS)
@@ -133,10 +174,20 @@ object CosmeticCss {
 
         return """
             (function() {
+                var host = (window.location.hostname || '').toLowerCase();
+                var isYouTube = host === 'youtube.com' || host.endsWith('.youtube.com');
+                var existingStyle = document.getElementById('puretube-cosmetic-style');
+                if (!isYouTube) {
+                    if (existingStyle && existingStyle.parentNode) {
+                        existingStyle.parentNode.removeChild(existingStyle);
+                    }
+                    return;
+                }
+
                 window.__puretubeHideShorts = $hideShortsLiteral;
                 var head = document.head || document.documentElement;
                 if (head) {
-                    var style = document.getElementById('puretube-cosmetic-style');
+                    var style = existingStyle;
                     if (!style) {
                         style = document.createElement('style');
                         style.id = 'puretube-cosmetic-style';
@@ -146,6 +197,36 @@ object CosmeticCss {
                 }
 
                 function applyDomCleanup() {
+                    var curHost = (window.location.hostname || '').toLowerCase();
+                    if (curHost !== 'youtube.com' && !curHost.endsWith('.youtube.com')) return;
+
+                    var topBars = document.querySelectorAll(
+                        'ytm-mobile-topbar-renderer, header.mobile-topbar-header, .mobile-topbar-header-content'
+                    );
+                    for (var t = 0; t < topBars.length; t++) {
+                        topBars[t].style.setProperty('display', 'none', 'important');
+                        topBars[t].style.setProperty('height', '0px', 'important');
+                    }
+
+                    var topContainers = document.querySelectorAll(
+                        '#app, .page-container, ytm-app, ytm-browse, ytm-search'
+                    );
+                    for (var c = 0; c < topContainers.length; c++) {
+                        if (topContainers[c].style.paddingTop && topContainers[c].style.paddingTop !== '0px') {
+                            topContainers[c].style.setProperty('padding-top', '0px', 'important');
+                        }
+                        if (topContainers[c].style.marginTop && topContainers[c].style.marginTop !== '0px') {
+                            topContainers[c].style.setProperty('margin-top', '0px', 'important');
+                        }
+                    }
+
+                    var chipBars = document.querySelectorAll(
+                        'ytm-feed-filter-chip-bar-renderer, .chip-bar-contents, ytm-feed-filter-chip-bar-renderer .chip-bar-wrapper'
+                    );
+                    for (var b = 0; b < chipBars.length; b++) {
+                        chipBars[b].style.setProperty('top', '0px', 'important');
+                    }
+
                     var hide = !!window.__puretubeHideShorts;
                     var pivotItems = document.querySelectorAll('ytm-pivot-bar-item-renderer');
                     for (var i = 0; i < pivotItems.length; i++) {

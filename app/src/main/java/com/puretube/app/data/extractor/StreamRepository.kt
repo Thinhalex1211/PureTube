@@ -627,6 +627,29 @@ class StreamRepository(
         }
     }
 
+    /**
+     * Fetches YouTube autocomplete search suggestions on [Dispatchers.IO].
+     * Fails gracefully with an empty list when offline or rate-limited.
+     */
+    suspend fun fetchSearchSuggestions(query: String): List<String> = withContext(ioDispatcher) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+        try {
+            ServiceList.YouTube.suggestionExtractor
+                .suggestionList(trimmed)
+                .asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(MAX_SEARCH_SUGGESTIONS)
+                .toList()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
     private fun mapErrorMessage(error: Throwable): String = when (error) {
         is ReCaptchaException ->
             "YouTube tạm thời yêu cầu xác minh (HTTP 429). Hãy thử lại hoặc chuyển sang Chế độ dự phòng (WebView)."
@@ -640,6 +663,7 @@ class StreamRepository(
 
     companion object {
         private const val MAX_RELATED_VIDEOS = 25
+        private const val MAX_SEARCH_SUGGESTIONS = 8
         private const val MAX_PLAYLIST_ITEMS = 120
         private const val MAX_PLAYLIST_PAGES = 4
         private val VI_DATE_FORMATTER: DateTimeFormatter =

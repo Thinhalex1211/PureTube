@@ -173,6 +173,7 @@ class MainActivity : ComponentActivity() {
                     Box(modifier = Modifier.fillMaxSize()) {
                         YouTubeBrowserScreen(
                             controller = webViewController,
+                            streamRepository = app.streamRepository,
                             updateChecker = app.updateChecker,
                             hideShorts = hideShorts,
                             defaultWebViewPlayback = defaultWebViewPlayback,
@@ -525,6 +526,10 @@ class MainActivity : ComponentActivity() {
                 return
             }
             closePlaylistsLibrary()
+            return
+        }
+        if (webViewController.isSearchActive.value) {
+            webViewController.closeSearch()
             return
         }
         if (webViewController.isWebViewScrolledDown()) {
