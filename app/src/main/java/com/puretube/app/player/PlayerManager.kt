@@ -12,7 +12,10 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.puretube.app.data.extractor.CommentsRepository
 import com.puretube.app.data.extractor.CommentsUiState
@@ -21,6 +24,7 @@ import com.puretube.app.data.extractor.RelatedVideoItem
 import com.puretube.app.data.extractor.StreamExtractionState
 import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.data.extractor.VideoQualityOption
+import com.puretube.app.data.playlist.PlaylistVideoItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +55,7 @@ data class PlayerUiState(
     val uploaderName: String = "",
     val uploaderAvatarUrl: String? = null,
     val uploaderSubscriberCount: Long = -1L,
+    val thumbnailUrl: String? = null,
     val viewCount: Long = -1L,
     val uploadDateText: String = "",
     val description: String = "",
@@ -67,6 +72,47 @@ data class PlayerUiState(
     val canFallbackToWebView: Boolean = false
 )
 
+enum class RepeatMode {
+    OFF,
+    ALL,
+    ONE
+}
+
+data class AutoplayCountdownState(
+    val nextVideo: PlaylistVideoItem,
+    val remainingSeconds: Int
+)
+
+/**
+ * Snapshot of active playlist queue state (local or YouTube playlist).
+ */
+data class PlaybackQueueState(
+    val playlistId: String? = null,
+    val playlistName: String = "",
+    val isLocalPlaylist: Boolean = false,
+    val originalItems: List<PlaylistVideoItem> = emptyList(),
+    val queueItems: List<PlaylistVideoItem> = emptyList(),
+    val currentIndex: Int = -1,
+    val isShuffleEnabled: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.OFF
+) {
+    val isActive: Boolean
+        get() = queueItems.isNotEmpty() && currentIndex in queueItems.indices
+
+    val currentItem: PlaylistVideoItem?
+        get() = queueItems.getOrNull(currentIndex)
+
+    val hasNext: Boolean
+        get() = isActive && (
+            currentIndex < queueItems.lastIndex ||
+                repeatMode == RepeatMode.ALL ||
+                repeatMode == RepeatMode.ONE
+            )
+
+    val hasPrevious: Boolean
+        get() = isActive && (currentIndex > 0 || repeatMode == RepeatMode.ALL)
+}
+
 /**
  * High-frequency playback position snapshot collected strictly inside the timeline UI.
  */
@@ -82,7 +128,8 @@ data class PlaybackProgress(
 class PlayerManager(
     context: Context,
     private val streamRepository: StreamRepository,
-    private val commentsRepository: CommentsRepository
+    private val commentsRepository: CommentsRepository,
+    initialAutoplayEnabled: Boolean = true
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -101,17 +148,52 @@ class PlayerManager(
     private val _isBackgroundAudioMode = MutableStateFlow(false)
     val isBackgroundAudioMode: StateFlow<Boolean> = _isBackgroundAudioMode.asStateFlow()
 
+    private val _isAutoplayEnabled = MutableStateFlow(initialAutoplayEnabled)
+    val isAutoplayEnabled: StateFlow<Boolean> = _isAutoplayEnabled.asStateFlow()
+
+    private val _queueState = MutableStateFlow(PlaybackQueueState())
+    val queueState: StateFlow<PlaybackQueueState> = _queueState.asStateFlow()
+
+    private val _autoplayCountdown = MutableStateFlow<AutoplayCountdownState?>(null)
+    val autoplayCountdown: StateFlow<AutoplayCountdownState?> = _autoplayCountdown.asStateFlow()
+
+    private val _canSkipPrevious = MutableStateFlow(false)
+    val canSkipPrevious: StateFlow<Boolean> = _canSkipPrevious.asStateFlow()
+
+    private val _canSkipNext = MutableStateFlow(false)
+    val canSkipNext: StateFlow<Boolean> = _canSkipNext.asStateFlow()
+
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private var loadJob: Job? = null
     private var commentsDelayJob: Job? = null
     private var progressJob: Job? = null
+    private var countdownJob: Job? = null
 
     private var currentStreamData: ExtractedStreamData? = null
     private var lastRequestedInput: String = ""
     private var hasAttemptedMuxedFallback: Boolean = false
     private var hasAttemptedHlsFallback: Boolean = false
     private var progressUpdatesEnabled: Boolean = false
+    private var immediateAdvanceAllowed: Boolean = false
+    private var isTransitioningQueueTrack: Boolean = false
+    private var lastHandledEndedKey: String = ""
+    private val sessionPlayedIds = linkedSetOf<String>()
+    private val standaloneBackStack = ArrayDeque<String>()
+
+    private val controllerListener = object : MediaController.Listener {
+        override fun onCustomCommand(
+            controller: MediaController,
+            command: SessionCommand,
+            args: Bundle
+        ): ListenableFuture<SessionResult> {
+            when (command.customAction) {
+                PlaybackService.ACTION_ON_SKIP_NEXT -> skipToNext(fromAutoEnd = false)
+                PlaybackService.ACTION_ON_SKIP_PREVIOUS -> skipToPrevious()
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+    }
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -126,10 +208,17 @@ class PlayerManager(
             val duration = resolveDurationMs(ctrl, currentStreamData)
 
             if (playbackState == Player.STATE_READY && ctrl != null) {
+                lastHandledEndedKey = ""
+                isTransitioningQueueTrack = false
+                syncQueueCapabilities()
                 val targetSpeed = _uiState.value.playbackSpeed
                 if (ctrl.playbackParameters.speed != targetSpeed) {
                     ctrl.playbackParameters = PlaybackParameters(targetSpeed, NORMAL_PITCH)
                 }
+            }
+
+            if (playbackState != Player.STATE_ENDED && _autoplayCountdown.value != null) {
+                cancelAutoplayCountdown()
             }
 
             _uiState.update { state ->
@@ -140,6 +229,10 @@ class PlayerManager(
             }
             syncProgressSnapshot()
             syncProgressPolling()
+
+            if (playbackState == Player.STATE_ENDED && ctrl != null && !_uiState.value.isLoadingStreams) {
+                handlePlaybackEnded(ctrl)
+            }
         }
 
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
@@ -179,6 +272,8 @@ class PlayerManager(
                 return
             }
 
+            isTransitioningQueueTrack = false
+            syncQueueCapabilities()
             _uiState.update {
                 it.copy(
                     isBuffering = false,
@@ -194,7 +289,9 @@ class PlayerManager(
         if (mediaController != null || controllerFuture != null) return
 
         val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
-        val future = MediaController.Builder(appContext, token).buildAsync()
+        val future = MediaController.Builder(appContext, token)
+            .setListener(controllerListener)
+            .buildAsync()
         controllerFuture = future
 
         future.addListener(
@@ -209,6 +306,7 @@ class PlayerManager(
                         controller.addListener(playerListener)
                         _player.value = controller
                         sendBackgroundAudioCommand(controller, _isBackgroundAudioMode.value, null)
+                        syncQueueCapabilities()
                         syncSnapshotFromController(controller)
                     }
                     .onFailure {
@@ -216,6 +314,204 @@ class PlayerManager(
                     }
             },
             ContextCompat.getMainExecutor(appContext)
+        )
+    }
+
+    fun setAutoplayEnabled(enabled: Boolean) {
+        _isAutoplayEnabled.value = enabled
+        if (!enabled && !_queueState.value.isActive) {
+            cancelAutoplayCountdown()
+        }
+        syncQueueCapabilities()
+    }
+
+    fun updateImmediateAdvanceAllowed(allowed: Boolean) {
+        immediateAdvanceAllowed = allowed
+        if (allowed) {
+            val activeCountdown = _autoplayCountdown.value
+            if (activeCountdown != null) {
+                cancelAutoplayCountdown()
+                advanceToCandidateImmediately(activeCountdown.nextVideo, fromAutoEnd = true)
+            }
+        }
+    }
+
+    fun cancelAutoplayCountdown() {
+        countdownJob?.cancel()
+        countdownJob = null
+        _autoplayCountdown.value = null
+    }
+
+    fun playAutoplayNextNow() {
+        val pending = _autoplayCountdown.value ?: return
+        cancelAutoplayCountdown()
+        advanceToCandidateImmediately(pending.nextVideo, fromAutoEnd = false)
+    }
+
+    fun playQueue(
+        playlistId: String?,
+        playlistName: String,
+        items: List<PlaylistVideoItem>,
+        startIndex: Int = 0,
+        shuffle: Boolean = false,
+        isLocalPlaylist: Boolean = true
+    ) {
+        val cleanItems = items.distinctBy { it.videoId }
+        if (cleanItems.isEmpty()) return
+
+        cancelAutoplayCountdown()
+        lastHandledEndedKey = ""
+        standaloneBackStack.clear()
+
+        val safeStartIndex = startIndex.coerceIn(0, cleanItems.lastIndex)
+        val startItem = cleanItems[safeStartIndex]
+        val orderedQueue = if (shuffle && cleanItems.size > 1) {
+            val remaining = cleanItems.filterIndexed { index, _ -> index != safeStartIndex }.shuffled()
+            listOf(startItem) + remaining
+        } else {
+            cleanItems
+        }
+        val activeIndex = if (shuffle) 0 else safeStartIndex
+
+        _queueState.value = PlaybackQueueState(
+            playlistId = playlistId,
+            playlistName = playlistName.ifBlank { "Danh sách phát" },
+            isLocalPlaylist = isLocalPlaylist,
+            originalItems = cleanItems,
+            queueItems = orderedQueue,
+            currentIndex = activeIndex,
+            isShuffleEnabled = shuffle,
+            repeatMode = _queueState.value.repeatMode
+        )
+        syncQueueCapabilities()
+        loadVideoInternal(
+            videoIdOrUrl = startItem.videoId,
+            keepQueue = true,
+            isTransitioning = false,
+            pushStandaloneHistory = false
+        )
+    }
+
+    fun jumpToQueueIndex(index: Int) {
+        val queue = _queueState.value
+        if (!queue.isActive || index !in queue.queueItems.indices) return
+        val target = queue.queueItems[index]
+        cancelAutoplayCountdown()
+        lastHandledEndedKey = ""
+        _queueState.value = queue.copy(currentIndex = index)
+        isTransitioningQueueTrack = _isBackgroundAudioMode.value
+        syncQueueCapabilities()
+        loadVideoInternal(
+            videoIdOrUrl = target.videoId,
+            keepQueue = true,
+            isTransitioning = _isBackgroundAudioMode.value,
+            pushStandaloneHistory = false
+        )
+    }
+
+    fun toggleShuffle() {
+        val queue = _queueState.value
+        if (!queue.isActive) return
+        val currentItem = queue.currentItem ?: return
+        val enableShuffle = !queue.isShuffleEnabled
+        val nextItems: List<PlaylistVideoItem>
+        val nextIndex: Int
+        if (enableShuffle) {
+            val rest = queue.originalItems.filterNot { it.videoId == currentItem.videoId }.shuffled()
+            nextItems = listOf(currentItem) + rest
+            nextIndex = 0
+        } else {
+            nextItems = queue.originalItems
+            nextIndex = nextItems.indexOfFirst { it.videoId == currentItem.videoId }.coerceAtLeast(0)
+        }
+        _queueState.value = queue.copy(
+            queueItems = nextItems,
+            currentIndex = nextIndex,
+            isShuffleEnabled = enableShuffle
+        )
+        syncQueueCapabilities()
+    }
+
+    fun cycleRepeatMode() {
+        val queue = _queueState.value
+        val nextMode = when (queue.repeatMode) {
+            RepeatMode.OFF -> RepeatMode.ALL
+            RepeatMode.ALL -> RepeatMode.ONE
+            RepeatMode.ONE -> RepeatMode.OFF
+        }
+        _queueState.value = queue.copy(repeatMode = nextMode)
+        syncQueueCapabilities()
+    }
+
+    fun skipToNext(fromAutoEnd: Boolean = false) {
+        cancelAutoplayCountdown()
+        val queue = _queueState.value
+        if (queue.isActive) {
+            val nextIndex = when {
+                queue.currentIndex < queue.queueItems.lastIndex -> queue.currentIndex + 1
+                queue.repeatMode == RepeatMode.ALL && queue.queueItems.isNotEmpty() -> 0
+                !fromAutoEnd && queue.queueItems.size > 1 -> 0
+                else -> -1
+            }
+            if (nextIndex in queue.queueItems.indices) {
+                val target = queue.queueItems[nextIndex]
+                lastHandledEndedKey = ""
+                _queueState.value = queue.copy(currentIndex = nextIndex)
+                isTransitioningQueueTrack = _isBackgroundAudioMode.value
+                syncQueueCapabilities()
+                loadVideoInternal(
+                    videoIdOrUrl = target.videoId,
+                    keepQueue = true,
+                    isTransitioning = _isBackgroundAudioMode.value,
+                    pushStandaloneHistory = false
+                )
+            }
+            return
+        }
+
+        val related = _uiState.value.relatedVideos
+        val candidate = related.firstOrNull { it.videoId !in sessionPlayedIds }
+            ?: if (!fromAutoEnd) related.firstOrNull() else null
+        if (candidate != null) {
+            advanceToCandidateImmediately(candidate.toPlaylistVideoItem(), fromAutoEnd = fromAutoEnd)
+        }
+    }
+
+    fun skipToPrevious() {
+        cancelAutoplayCountdown()
+        val queue = _queueState.value
+        if (queue.isActive) {
+            val prevIndex = when {
+                queue.currentIndex > 0 -> queue.currentIndex - 1
+                queue.repeatMode == RepeatMode.ALL && queue.queueItems.isNotEmpty() ->
+                    queue.queueItems.lastIndex
+                else -> -1
+            }
+            if (prevIndex in queue.queueItems.indices) {
+                val target = queue.queueItems[prevIndex]
+                lastHandledEndedKey = ""
+                _queueState.value = queue.copy(currentIndex = prevIndex)
+                isTransitioningQueueTrack = _isBackgroundAudioMode.value
+                syncQueueCapabilities()
+                loadVideoInternal(
+                    videoIdOrUrl = target.videoId,
+                    keepQueue = true,
+                    isTransitioning = _isBackgroundAudioMode.value,
+                    pushStandaloneHistory = false
+                )
+            }
+            return
+        }
+
+        val previousVideoId = standaloneBackStack.removeLastOrNull() ?: return
+        lastHandledEndedKey = ""
+        isTransitioningQueueTrack = _isBackgroundAudioMode.value
+        syncQueueCapabilities()
+        loadVideoInternal(
+            videoIdOrUrl = previousVideoId,
+            keepQueue = false,
+            isTransitioning = _isBackgroundAudioMode.value,
+            pushStandaloneHistory = false
         )
     }
 
@@ -233,18 +529,56 @@ class PlayerManager(
     }
 
     fun playVideo(videoIdOrUrl: String) {
+        loadVideoInternal(
+            videoIdOrUrl = videoIdOrUrl,
+            keepQueue = false,
+            isTransitioning = false,
+            pushStandaloneHistory = true
+        )
+    }
+
+    private fun loadVideoInternal(
+        videoIdOrUrl: String,
+        keepQueue: Boolean,
+        isTransitioning: Boolean,
+        pushStandaloneHistory: Boolean
+    ) {
         val trimmed = videoIdOrUrl.trim()
         if (trimmed.isEmpty()) return
+
+        cancelAutoplayCountdown()
+        lastHandledEndedKey = ""
+
+        val parsedId = StreamRepository.extractVideoId(trimmed) ?: trimmed
+        if (!keepQueue) {
+            val prevVideoId = _uiState.value.videoId
+            if (pushStandaloneHistory &&
+                prevVideoId.isNotBlank() &&
+                prevVideoId != parsedId &&
+                !_uiState.value.isLoadingStreams
+            ) {
+                if (standaloneBackStack.lastOrNull() != prevVideoId) {
+                    standaloneBackStack.addLast(prevVideoId)
+                    while (standaloneBackStack.size > MAX_STANDALONE_HISTORY) {
+                        standaloneBackStack.removeFirst()
+                    }
+                }
+            }
+            if (_queueState.value.isActive) {
+                _queueState.value = PlaybackQueueState(repeatMode = _queueState.value.repeatMode)
+            }
+        }
 
         lastRequestedInput = trimmed
         hasAttemptedMuxedFallback = false
         hasAttemptedHlsFallback = false
+        isTransitioningQueueTrack = isTransitioning
+        syncQueueCapabilities()
         connect()
 
         loadJob?.cancel()
         commentsDelayJob?.cancel()
         loadJob = scope.launch {
-            val parsedId = StreamRepository.extractVideoId(trimmed) ?: trimmed
             val fallbackWatchUrl = if (trimmed.startsWith("http")) {
                 trimmed
             } else {
@@ -261,6 +595,7 @@ class PlayerManager(
                     uploaderName = "",
                     uploaderAvatarUrl = null,
                     uploaderSubscriberCount = -1L,
+                    thumbnailUrl = "https://i.ytimg.com/vi/$parsedId/hqdefault.jpg",
                     viewCount = -1L,
                     uploadDateText = "",
                     description = "",
@@ -280,9 +615,12 @@ class PlayerManager(
                 is StreamExtractionState.Success -> {
                     val data = extraction.data
                     currentStreamData = data
+                    sessionPlayedIds.add(data.videoId)
 
                     val controller = awaitController()
                     if (controller == null) {
+                        isTransitioningQueueTrack = false
+                        syncQueueCapabilities()
                         _uiState.update {
                             it.copy(
                                 isLoadingStreams = false,
@@ -311,6 +649,8 @@ class PlayerManager(
                         )
                         scheduleCommentsLoad(data.videoId, data.watchUrl)
                     } else {
+                        isTransitioningQueueTrack = false
+                        syncQueueCapabilities()
                         _uiState.update {
                             it.copy(
                                 isLoadingStreams = false,
@@ -319,9 +659,12 @@ class PlayerManager(
                             )
                         }
                     }
+                    syncQueueCapabilities()
                 }
 
                 is StreamExtractionState.Error -> {
+                    isTransitioningQueueTrack = false
+                    syncQueueCapabilities()
                     _uiState.update {
                         it.copy(
                             videoId = extraction.videoId,
@@ -343,7 +686,12 @@ class PlayerManager(
 
     fun retryCurrentVideo() {
         if (lastRequestedInput.isNotBlank()) {
-            playVideo(lastRequestedInput)
+            loadVideoInternal(
+                videoIdOrUrl = lastRequestedInput,
+                keepQueue = _queueState.value.isActive,
+                isTransitioning = false,
+                pushStandaloneHistory = false
+            )
         }
     }
 
@@ -375,6 +723,8 @@ class PlayerManager(
     fun togglePlayPause() {
         val controller = mediaController ?: return
         if (controller.playbackState == Player.STATE_ENDED) {
+            cancelAutoplayCountdown()
+            lastHandledEndedKey = ""
             controller.seekTo(0L)
             controller.playWhenReady = true
             controller.play()
@@ -391,6 +741,8 @@ class PlayerManager(
 
     fun seekTo(positionMs: Long) {
         val controller = mediaController ?: return
+        cancelAutoplayCountdown()
+        lastHandledEndedKey = ""
         val duration = resolveDurationMs(controller, currentStreamData)
         val clamped = if (duration > 0L) {
             positionMs.coerceIn(0L, duration)
@@ -469,14 +821,21 @@ class PlayerManager(
     }
 
     fun stopPlayback() {
+        cancelAutoplayCountdown()
         loadJob?.cancel()
         commentsDelayJob?.cancel()
         progressJob?.cancel()
         progressUpdatesEnabled = false
+        isTransitioningQueueTrack = false
+        lastHandledEndedKey = ""
+        standaloneBackStack.clear()
+        sessionPlayedIds.clear()
         currentStreamData = null
+        _queueState.value = PlaybackQueueState(repeatMode = _queueState.value.repeatMode)
         if (_isBackgroundAudioMode.value) {
             _isBackgroundAudioMode.value = false
         }
+        syncQueueCapabilities()
         mediaController?.run {
             sendBackgroundAudioCommand(this, false, null)
             stop()
@@ -507,6 +866,7 @@ class PlayerManager(
     }
 
     fun release() {
+        cancelAutoplayCountdown()
         loadJob?.cancel()
         commentsDelayJob?.cancel()
         progressJob?.cancel()
@@ -565,6 +925,7 @@ class PlayerManager(
                 uploaderName = data.uploaderName,
                 uploaderAvatarUrl = data.uploaderAvatarUrl,
                 uploaderSubscriberCount = data.uploaderSubscriberCount,
+                thumbnailUrl = data.thumbnailUrl,
                 viewCount = data.viewCount,
                 uploadDateText = data.uploadDateText,
                 description = data.description,
@@ -618,6 +979,7 @@ class PlayerManager(
                 uploaderName = data.uploaderName,
                 uploaderAvatarUrl = data.uploaderAvatarUrl,
                 uploaderSubscriberCount = data.uploaderSubscriberCount,
+                thumbnailUrl = data.thumbnailUrl,
                 viewCount = data.viewCount,
                 uploadDateText = data.uploadDateText,
                 description = data.description,
@@ -736,6 +1098,132 @@ class PlayerManager(
         }
     }
 
+    private fun handlePlaybackEnded(controller: MediaController) {
+        val currentVideoId = _uiState.value.videoId
+        if (currentVideoId.isBlank() || _uiState.value.isLiveStream) return
+        val queue = _queueState.value
+        val endedKey = "$currentVideoId:${queue.currentIndex}"
+        if (endedKey == lastHandledEndedKey) return
+        lastHandledEndedKey = endedKey
+
+        if (queue.isActive && queue.repeatMode == RepeatMode.ONE) {
+            lastHandledEndedKey = ""
+            controller.seekTo(0L)
+            controller.playWhenReady = true
+            controller.play()
+            return
+        }
+
+        val nextCandidate = resolveNextAutoplayCandidate() ?: return
+        if (_isBackgroundAudioMode.value || immediateAdvanceAllowed) {
+            advanceToCandidateImmediately(nextCandidate, fromAutoEnd = true)
+            return
+        }
+
+        countdownJob?.cancel()
+        countdownJob = scope.launch {
+            for (remaining in AUTOPLAY_COUNTDOWN_SECONDS downTo 1) {
+                _autoplayCountdown.value = AutoplayCountdownState(
+                    nextVideo = nextCandidate,
+                    remainingSeconds = remaining
+                )
+                delay(1_000L)
+            }
+            _autoplayCountdown.value = null
+            advanceToCandidateImmediately(nextCandidate, fromAutoEnd = true)
+        }
+    }
+
+    private fun resolveNextAutoplayCandidate(): PlaylistVideoItem? {
+        val queue = _queueState.value
+        if (queue.isActive) {
+            val nextIndex = when {
+                queue.currentIndex < queue.queueItems.lastIndex -> queue.currentIndex + 1
+                queue.repeatMode == RepeatMode.ALL && queue.queueItems.isNotEmpty() -> 0
+                else -> -1
+            }
+            return queue.queueItems.getOrNull(nextIndex)
+        }
+        if (!_isAutoplayEnabled.value) return null
+        val relatedCandidate = _uiState.value.relatedVideos
+            .firstOrNull { it.videoId !in sessionPlayedIds }
+            ?: return null
+        return relatedCandidate.toPlaylistVideoItem()
+    }
+
+    private fun advanceToCandidateImmediately(
+        target: PlaylistVideoItem,
+        fromAutoEnd: Boolean
+    ) {
+        val queue = _queueState.value
+        if (queue.isActive) {
+            val matchedIndex = queue.queueItems.indexOfFirst { it.videoId == target.videoId }
+            val nextIndex = if (matchedIndex >= 0) {
+                matchedIndex
+            } else if (queue.currentIndex < queue.queueItems.lastIndex) {
+                queue.currentIndex + 1
+            } else if (queue.repeatMode == RepeatMode.ALL || !fromAutoEnd) {
+                0
+            } else {
+                -1
+            }
+            if (nextIndex in queue.queueItems.indices) {
+                val resolved = queue.queueItems[nextIndex]
+                _queueState.value = queue.copy(currentIndex = nextIndex)
+                isTransitioningQueueTrack = _isBackgroundAudioMode.value
+                syncQueueCapabilities()
+                loadVideoInternal(
+                    videoIdOrUrl = resolved.videoId,
+                    keepQueue = true,
+                    isTransitioning = _isBackgroundAudioMode.value,
+                    pushStandaloneHistory = false
+                )
+            }
+            return
+        }
+
+        isTransitioningQueueTrack = _isBackgroundAudioMode.value
+        syncQueueCapabilities()
+        loadVideoInternal(
+            videoIdOrUrl = target.videoId,
+            keepQueue = false,
+            isTransitioning = _isBackgroundAudioMode.value,
+            pushStandaloneHistory = true
+        )
+    }
+
+    private fun syncQueueCapabilities() {
+        val queue = _queueState.value
+        val canPrev = if (queue.isActive) {
+            queue.hasPrevious
+        } else {
+            standaloneBackStack.isNotEmpty()
+        }
+        val canNext = if (queue.isActive) {
+            queue.hasNext || queue.queueItems.size > 1
+        } else {
+            _uiState.value.relatedVideos.isNotEmpty()
+        }
+        _canSkipPrevious.value = canPrev
+        _canSkipNext.value = canNext
+
+        val controller = mediaController ?: return
+        val args = Bundle().apply {
+            putBoolean(PlaybackService.EXTRA_CAN_SKIP_PREVIOUS, canPrev)
+            putBoolean(PlaybackService.EXTRA_CAN_SKIP_NEXT, canNext)
+            putBoolean(PlaybackService.EXTRA_IS_TRANSITIONING_QUEUE, isTransitioningQueueTrack)
+        }
+        controller.sendCustomCommand(PlaybackService.COMMAND_SYNC_QUEUE_STATE, args)
+    }
+
+    private fun RelatedVideoItem.toPlaylistVideoItem(): PlaylistVideoItem = PlaylistVideoItem(
+        videoId = videoId,
+        title = title,
+        channelName = uploaderName,
+        thumbnailUrl = thumbnailUrl,
+        durationSeconds = durationSeconds
+    )
+
     private fun resolveDurationMs(
         controller: Player?,
         data: ExtractedStreamData?
@@ -754,6 +1242,8 @@ class PlayerManager(
         )
         private const val NORMAL_PITCH = 1.0f
         private const val SEEK_STEP_MS = 10_000L
+        private const val AUTOPLAY_COUNTDOWN_SECONDS = 5
+        private const val MAX_STANDALONE_HISTORY = 20
         private const val COMMENTS_LOAD_DELAY_MS = 350L
         private const val PROGRESS_POLL_INTERVAL_MS = 250L
     }

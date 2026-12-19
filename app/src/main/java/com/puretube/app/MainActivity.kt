@@ -14,6 +14,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -36,11 +43,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.puretube.app.data.adblock.PureTubePreferences
 import com.puretube.app.data.extractor.StreamRepository
+import com.puretube.app.data.playlist.PlaylistVideoItem
 import com.puretube.app.player.PlayerManager
 import com.puretube.app.ui.browser.YouTubeBrowserScreen
 import com.puretube.app.ui.browser.YouTubeWebViewController
 import com.puretube.app.ui.player.NativePlayerScreen
 import com.puretube.app.ui.player.PlayerDisplayMode
+import com.puretube.app.ui.playlist.PlaylistsScreen
+import com.puretube.app.ui.playlist.RemotePlaylistUiState
 import com.puretube.app.ui.splash.PureTubeSplashOverlay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -62,8 +72,12 @@ class MainActivity : ComponentActivity() {
     private val isClosingPlayer = MutableStateFlow(false)
     private val isInPipMode = MutableStateFlow(false)
     private val isLandscape = MutableStateFlow(false)
+    private val isPlaylistsVisible = MutableStateFlow(false)
+    private val selectedLocalPlaylistId = MutableStateFlow<String?>(null)
+    private val remotePlaylistState = MutableStateFlow<RemotePlaylistUiState>(RemotePlaylistUiState.Idle)
     private var skipAutoPipOnce: Boolean = false
     private var closePlayerJob: Job? = null
+    private var remotePlaylistJob: Job? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -82,13 +96,17 @@ class MainActivity : ComponentActivity() {
         playerManager = PlayerManager(
             context = applicationContext,
             streamRepository = app.streamRepository,
-            commentsRepository = app.commentsRepository
+            commentsRepository = app.commentsRepository,
+            initialAutoplayEnabled = preferences.autoplayEnabled.value
         )
         playerManager.connect()
 
         webViewController = YouTubeWebViewController(
-            onOpenNativePlayer = { videoId, _ ->
-                openNativePlayer(videoId)
+            onOpenNativePlayer = { videoId, watchUrl ->
+                handleWebViewVideoSelected(videoId, watchUrl)
+            },
+            onOpenPlaylist = { playlistId, playlistUrl ->
+                openRemoteYouTubePlaylist(playlistId, playlistUrl, fallbackVideoId = null)
             },
             onWebViewPlaybackActivated = {
                 stopNativePlayerForWebView()
@@ -107,6 +125,10 @@ class MainActivity : ComponentActivity() {
             val landscape by isLandscape.collectAsStateWithLifecycle()
             val hideShorts by preferences.hideShorts.collectAsStateWithLifecycle()
             val defaultWebViewPlayback by preferences.defaultWebViewPlayback.collectAsStateWithLifecycle()
+            val autoplayEnabled by preferences.autoplayEnabled.collectAsStateWithLifecycle()
+            val playlistsVisible by isPlaylistsVisible.collectAsStateWithLifecycle()
+            val activeLocalPlaylistId by selectedLocalPlaylistId.collectAsStateWithLifecycle()
+            val remotePlState by remotePlaylistState.collectAsStateWithLifecycle()
             val bottomBarHeightCssPx by webViewController.bottomBarHeightDp.collectAsStateWithLifecycle()
 
             var showColdSplash by rememberSaveable {
@@ -121,9 +143,15 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            LaunchedEffect(mode, pipMode, closingMini) {
+            LaunchedEffect(mode, pipMode, closingMini, playlistsVisible) {
                 webViewController.syncMiniPlayerPadding(
-                    isMiniMode = mode == PlayerDisplayMode.MINI && !pipMode && !closingMini
+                    isMiniMode = mode == PlayerDisplayMode.MINI &&
+                        !pipMode &&
+                        !closingMini &&
+                        !playlistsVisible
+                )
+                playerManager.updateImmediateAdvanceAllowed(
+                    pipMode || mode == PlayerDisplayMode.MINI
                 )
             }
 
@@ -148,9 +176,12 @@ class MainActivity : ComponentActivity() {
                             updateChecker = app.updateChecker,
                             hideShorts = hideShorts,
                             defaultWebViewPlayback = defaultWebViewPlayback,
-                            isObscuredByPlayer = isExpandedActive || pipMode,
+                            autoplayEnabled = autoplayEnabled,
+                            isObscuredByPlayer = isExpandedActive || pipMode || playlistsVisible,
                             onToggleHideShorts = preferences::setHideShorts,
                             onToggleDefaultWebViewPlayback = preferences::setDefaultWebViewPlayback,
+                            onToggleAutoplay = ::toggleAutoplayPreference,
+                            onOpenPlaylists = ::openLocalPlaylistsLibrary,
                             onReturnToNativePlayer = { videoId ->
                                 openNativePlayer(videoId)
                             },
@@ -160,11 +191,14 @@ class MainActivity : ComponentActivity() {
                         if (mode != PlayerDisplayMode.HIDDEN) {
                             NativePlayerScreen(
                                 playerManager = playerManager,
+                                playlistRepository = app.playlistRepository,
                                 displayMode = mode,
                                 isClosingMini = closingMini,
                                 isInPipMode = pipMode,
                                 isLandscape = landscape,
+                                isAutoplayEnabled = autoplayEnabled,
                                 youtubeBottomBarHeightDp = bottomBarHeightCssPx.dp,
+                                onToggleAutoplay = ::toggleAutoplayPreference,
                                 onMinimizeToMini = ::minimizeToMiniPlayer,
                                 onExpandFromMini = ::expandMiniPlayer,
                                 onClosePlayer = ::closeNativePlayer,
@@ -172,6 +206,31 @@ class MainActivity : ComponentActivity() {
                                 onEnterBackgroundAudioMode = ::enterBackgroundAudioMode,
                                 onToggleOrientation = ::togglePlayerOrientation,
                                 onOpenWebViewFallback = ::switchToWebViewFallback
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = playlistsVisible && !isExpandedActive && !pipMode,
+                            enter = slideInVertically(
+                                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
+                            ) { it / 4 } + fadeIn(tween(durationMillis = 180)),
+                            exit = slideOutVertically(
+                                animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing)
+                            ) { it / 4 } + fadeOut(tween(durationMillis = 140))
+                        ) {
+                            PlaylistsScreen(
+                                playlistRepository = app.playlistRepository,
+                                selectedLocalPlaylistId = activeLocalPlaylistId,
+                                remotePlaylistState = remotePlState,
+                                onSelectLocalPlaylist = { selectedLocalPlaylistId.value = it },
+                                onRetryRemotePlaylist = { url ->
+                                    val listId = StreamRepository.extractPlaylistId(url).orEmpty()
+                                    if (listId.isNotBlank()) {
+                                        openRemoteYouTubePlaylist(listId, url, fallbackVideoId = null)
+                                    }
+                                },
+                                onPlayQueue = ::playQueueFromLibrary,
+                                onClose = ::closePlaylistsLibrary
                             )
                         }
 
@@ -242,6 +301,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        closePlayerJob?.cancel()
+        remotePlaylistJob?.cancel()
         if (!isChangingConfigurations) {
             playerManager.release()
             webViewController.destroy()
@@ -249,9 +310,108 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun toggleAutoplayPreference(enabled: Boolean) {
+        preferences.setAutoplayEnabled(enabled)
+        playerManager.setAutoplayEnabled(enabled)
+    }
+
+    private fun handleWebViewVideoSelected(videoId: String, watchUrl: String) {
+        val listId = StreamRepository.extractPlaylistId(watchUrl)
+        if (!listId.isNullOrBlank() && !StreamRepository.isMixPlaylistId(listId)) {
+            openRemoteYouTubePlaylist(
+                playlistId = listId,
+                playlistUrl = "https://www.youtube.com/playlist?list=$listId",
+                fallbackVideoId = videoId
+            )
+            return
+        }
+        openNativePlayer(videoId)
+    }
+
+    private fun openLocalPlaylistsLibrary() {
+        remotePlaylistJob?.cancel()
+        remotePlaylistState.value = RemotePlaylistUiState.Idle
+        selectedLocalPlaylistId.value = null
+        isPlaylistsVisible.value = true
+    }
+
+    private fun closePlaylistsLibrary() {
+        remotePlaylistJob?.cancel()
+        remotePlaylistState.value = RemotePlaylistUiState.Idle
+        selectedLocalPlaylistId.value = null
+        isPlaylistsVisible.value = false
+        if (playerMode.value != PlayerDisplayMode.EXPANDED) {
+            webViewController.syncNativePlayerActive(false)
+        }
+    }
+
+    private fun openRemoteYouTubePlaylist(
+        playlistId: String,
+        playlistUrl: String,
+        fallbackVideoId: String?
+    ) {
+        remotePlaylistJob?.cancel()
+        selectedLocalPlaylistId.value = null
+        remotePlaylistState.value = RemotePlaylistUiState.Loading(playlistId)
+        isPlaylistsVisible.value = true
+        val app = application as PureTubeApp
+        remotePlaylistJob = lifecycleScope.launch {
+            val result = app.streamRepository.extractPlaylist(playlistUrl)
+            result.fold(
+                onSuccess = { data ->
+                    remotePlaylistState.value = RemotePlaylistUiState.Success(data)
+                },
+                onFailure = { error ->
+                    if (!fallbackVideoId.isNullOrBlank()) {
+                        remotePlaylistState.value = RemotePlaylistUiState.Idle
+                        isPlaylistsVisible.value = false
+                        openNativePlayer(fallbackVideoId)
+                    } else {
+                        remotePlaylistState.value = RemotePlaylistUiState.Error(
+                            playlistId = playlistId,
+                            sourceUrl = playlistUrl,
+                            message = error.message ?: "Không thể tải danh sách phát YouTube."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private fun playQueueFromLibrary(
+        playlistId: String?,
+        playlistName: String,
+        items: List<PlaylistVideoItem>,
+        startIndex: Int,
+        shuffle: Boolean,
+        isLocal: Boolean
+    ) {
+        closePlayerJob?.cancel()
+        remotePlaylistJob?.cancel()
+        isClosingPlayer.value = false
+        remotePlaylistState.value = RemotePlaylistUiState.Idle
+        selectedLocalPlaylistId.value = null
+        isPlaylistsVisible.value = false
+        webViewController.clearFallbackMode()
+        webViewController.pauseWebVideos()
+        webViewController.syncNativePlayerActive(true)
+        playerMode.value = PlayerDisplayMode.EXPANDED
+        playerManager.playQueue(
+            playlistId = playlistId,
+            playlistName = playlistName,
+            items = items,
+            startIndex = startIndex,
+            shuffle = shuffle,
+            isLocalPlaylist = isLocal
+        )
+    }
+
     private fun openNativePlayer(videoIdOrUrl: String) {
         closePlayerJob?.cancel()
+        remotePlaylistJob?.cancel()
         isClosingPlayer.value = false
+        remotePlaylistState.value = RemotePlaylistUiState.Idle
+        isPlaylistsVisible.value = false
         webViewController.clearFallbackMode()
         webViewController.pauseWebVideos()
         webViewController.syncNativePlayerActive(true)
@@ -353,6 +513,18 @@ class MainActivity : ComponentActivity() {
                 return
             }
             minimizeToMiniPlayer()
+            return
+        }
+        if (isPlaylistsVisible.value) {
+            if (remotePlaylistState.value !is RemotePlaylistUiState.Idle) {
+                closePlaylistsLibrary()
+                return
+            }
+            if (selectedLocalPlaylistId.value != null) {
+                selectedLocalPlaylistId.value = null
+                return
+            }
+            closePlaylistsLibrary()
             return
         }
         if (webViewController.isWebViewScrolledDown()) {

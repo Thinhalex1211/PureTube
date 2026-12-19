@@ -23,8 +23,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoMode
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Public
@@ -34,6 +36,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -47,6 +51,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -70,11 +76,13 @@ fun PlayerSettingsSheet(
     qualityOptions: List<VideoQualityOption>,
     selectedQuality: VideoQualityOption?,
     isLiveStream: Boolean,
+    isAutoplayEnabled: Boolean,
     currentSpeed: Float,
     currentQualityLabel: String,
     currentSpeedLabel: String,
     onSelectQuality: (VideoQualityOption) -> Unit,
     onSelectSpeed: (Float) -> Unit,
+    onToggleAutoplay: (Boolean) -> Unit,
     onSwitchToWebView: () -> Unit,
     onPageChanged: () -> Unit = {},
     onDismiss: () -> Unit
@@ -154,6 +162,14 @@ fun PlayerSettingsSheet(
                                 onDismiss()
                                 onSwitchToWebView()
                             }
+                        )
+
+                        PlayerSettingsToggleRow(
+                            icon = Icons.Rounded.AutoMode,
+                            title = "Tự động phát",
+                            subtitle = "Chuyển video tiếp theo khi kết thúc",
+                            checked = isAutoplayEnabled,
+                            onCheckedChange = onToggleAutoplay
                         )
                     }
                 }
@@ -267,6 +283,72 @@ private fun PlayerSettingsOptionRow(
                 contentDescription = null,
                 tint = PlayerSettingsMutedText,
                 modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayerSettingsToggleRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Surface(
+        color = Color.White.copy(alpha = 0.05f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .semantics {
+                    stateDescription = if (checked) "Đang bật" else "Đang tắt"
+                }
+                .toggleable(
+                    value = checked,
+                    role = Role.Switch,
+                    onValueChange = onCheckedChange
+                )
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.92f),
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PlayerSettingsMutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = Color(0xFFFF3B30)
+                )
             )
         }
     }

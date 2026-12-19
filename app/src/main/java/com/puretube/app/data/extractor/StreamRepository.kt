@@ -4,6 +4,8 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.os.Build
 import androidx.core.text.HtmlCompat
+import com.puretube.app.data.playlist.PlaylistVideoItem
+import com.puretube.app.data.playlist.RemotePlaylistData
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -13,9 +15,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.Image
 import org.schabi.newpipe.extractor.MediaFormat
+import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.exceptions.ExtractionException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
@@ -545,6 +549,84 @@ class StreamRepository(
         }
     }
 
+    /**
+     * Extracts a YouTube playlist and paginates up to [maxItems] items on [Dispatchers.IO].
+     */
+    suspend fun extractPlaylist(
+        playlistUrlOrId: String,
+        maxItems: Int = MAX_PLAYLIST_ITEMS
+    ): Result<RemotePlaylistData> = withContext(ioDispatcher) {
+        val playlistId = extractPlaylistId(playlistUrlOrId) ?: playlistUrlOrId.trim()
+        val canonicalUrl = buildPlaylistUrl(playlistUrlOrId, playlistId)
+        try {
+            val info = PlaylistInfo.getInfo(ServiceList.YouTube, canonicalUrl)
+            val collected = linkedMapOf<String, PlaylistVideoItem>()
+
+            fun appendItems(rawItems: List<StreamInfoItem>?) {
+                if (rawItems.isNullOrEmpty()) return
+                for (item in rawItems) {
+                    if (collected.size >= maxItems) break
+                    val videoId = extractVideoId(item.url.orEmpty()) ?: continue
+                    if (collected.containsKey(videoId)) continue
+                    val title = item.name.orEmpty().trim()
+                    if (title.isEmpty()) continue
+                    collected[videoId] = PlaylistVideoItem(
+                        videoId = videoId,
+                        title = title,
+                        channelName = item.uploaderName.orEmpty().ifBlank { "YouTube" },
+                        thumbnailUrl = pickBestImageUrl(item.thumbnails)
+                            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                        durationSeconds = item.duration.coerceAtLeast(0L)
+                    )
+                }
+            }
+
+            appendItems(info.relatedItems)
+            var nextPage: Page? = info.nextPage
+            var pagesLoaded = 1
+            while (Page.isValid(nextPage) &&
+                collected.size < maxItems &&
+                pagesLoaded < MAX_PLAYLIST_PAGES
+            ) {
+                val pageData = PlaylistInfo.getMoreItems(
+                    ServiceList.YouTube,
+                    canonicalUrl,
+                    nextPage
+                )
+                appendItems(pageData.items)
+                nextPage = pageData.nextPage
+                pagesLoaded++
+            }
+
+            val itemsList = collected.values.toList()
+            if (itemsList.isEmpty()) {
+                return@withContext Result.failure(
+                    ExtractionException("Danh sách phát không có video khả dụng.")
+                )
+            }
+
+            val resolvedThumb = pickBestImageUrl(info.thumbnails)
+                ?: itemsList.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+            val resolvedCount = if (info.streamCount > 0L) info.streamCount else itemsList.size.toLong()
+
+            Result.success(
+                RemotePlaylistData(
+                    playlistId = playlistId,
+                    title = info.name.orEmpty().ifBlank { "Danh sách phát YouTube" },
+                    uploaderName = info.uploaderName.orEmpty().ifBlank { "YouTube" },
+                    thumbnailUrl = resolvedThumb,
+                    streamCount = resolvedCount,
+                    items = itemsList,
+                    sourceUrl = canonicalUrl
+                )
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
+    }
+
     private fun mapErrorMessage(error: Throwable): String = when (error) {
         is ReCaptchaException ->
             "YouTube tạm thời yêu cầu xác minh (HTTP 429). Hãy thử lại hoặc chuyển sang Chế độ dự phòng (WebView)."
@@ -558,10 +640,42 @@ class StreamRepository(
 
     companion object {
         private const val MAX_RELATED_VIDEOS = 25
+        private const val MAX_PLAYLIST_ITEMS = 120
+        private const val MAX_PLAYLIST_PAGES = 4
         private val VI_DATE_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("d 'thg' M, yyyy", Locale.forLanguageTag("vi-VN"))
         private val RESOLUTION_DIGITS_REGEX = Regex("(\\d+)p")
         private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+
+        fun extractPlaylistId(playlistIdOrUrl: String): String? {
+            val trimmed = playlistIdOrUrl.trim()
+            if (trimmed.isEmpty()) return null
+            if (!trimmed.contains('/') && !trimmed.contains('?') && !trimmed.contains(':')) {
+                return trimmed
+            }
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            return extractQueryParam(uri.rawQuery, "list")?.takeIf { it.isNotBlank() }
+        }
+
+        fun isMixPlaylistId(playlistId: String): Boolean {
+            return playlistId.startsWith("RD")
+        }
+
+        fun isStandalonePlaylistUrl(rawUrl: String): Boolean {
+            val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+            val host = uri.host.orEmpty().lowercase()
+            if (!host.contains("youtube.com")) return false
+            val path = uri.path.orEmpty()
+            return path.startsWith("/playlist") &&
+                !extractQueryParam(uri.rawQuery, "list").isNullOrBlank()
+        }
+
+        private fun buildPlaylistUrl(rawInput: String, playlistId: String): String {
+            if (playlistId.isNotBlank()) {
+                return "https://www.youtube.com/playlist?list=$playlistId"
+            }
+            return rawInput.trim()
+        }
 
         fun extractVideoId(videoIdOrUrl: String): String? {
             val trimmed = videoIdOrUrl.trim()

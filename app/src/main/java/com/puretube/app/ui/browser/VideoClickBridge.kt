@@ -13,6 +13,7 @@ import org.json.JSONObject
  */
 class VideoClickBridge(
     private val onVideoSelected: (videoId: String, watchUrl: String) -> Unit,
+    private val onPlaylistSelected: (playlistId: String, playlistUrl: String) -> Unit = { _, _ -> },
     private val onBottomBarHeightChanged: (heightCssPx: Int) -> Unit = {},
     private val onWebScrollChanged: (atTop: Boolean, isScrolledDown: Boolean) -> Unit = { _, _ -> },
     private val onHorizontalTouchChanged: (Boolean) -> Unit = {}
@@ -27,6 +28,8 @@ class VideoClickBridge(
 
     private var lastDispatchedId: String? = null
     private var lastDispatchedAtMs: Long = 0L
+    private var lastDispatchedPlaylistId: String? = null
+    private var lastDispatchedPlaylistAtMs: Long = 0L
 
     /**
      * Called from WebView's JavaBridge background thread when a video link or SPA navigation occurs.
@@ -48,10 +51,41 @@ class VideoClickBridge(
             lastDispatchedAtMs = now
         }
 
-        val canonicalWatchUrl = "https://m.youtube.com/watch?v=$videoId"
+        val resolvedUrl = if (rawUrlOrId.startsWith("http://") || rawUrlOrId.startsWith("https://")) {
+            rawUrlOrId
+        } else {
+            "https://m.youtube.com/watch?v=$videoId"
+        }
         mainHandler.post {
             if (!bypassAll && videoId != bypassVideoId) {
-                onVideoSelected.invoke(videoId, canonicalWatchUrl)
+                onVideoSelected.invoke(videoId, resolvedUrl)
+            }
+        }
+    }
+
+    /**
+     * Called from WebView when the user clicks or navigates to a standalone YouTube playlist URL.
+     */
+    @JavascriptInterface
+    fun onPlaylistSelected(rawUrl: String?) {
+        if (bypassAll || rawUrl.isNullOrBlank()) return
+        val playlistId = StreamRepository.extractPlaylistId(rawUrl) ?: return
+
+        val now = SystemClock.elapsedRealtime()
+        synchronized(this) {
+            if (playlistId == lastDispatchedPlaylistId &&
+                (now - lastDispatchedPlaylistAtMs) < DEDUP_WINDOW_MS
+            ) {
+                return
+            }
+            lastDispatchedPlaylistId = playlistId
+            lastDispatchedPlaylistAtMs = now
+        }
+
+        val canonicalUrl = "https://www.youtube.com/playlist?list=$playlistId"
+        mainHandler.post {
+            if (!bypassAll) {
+                onPlaylistSelected.invoke(playlistId, canonicalUrl)
             }
         }
     }
@@ -147,6 +181,20 @@ class VideoClickBridge(
                     function shouldInterceptVideo(videoId) {
                         if (!videoId || window.__puretubeBypassAll) return false;
                         return videoId !== window.__puretubeBypassVideoId;
+                    }
+
+                    function extractStandalonePlaylistId(rawUrl) {
+                        if (!rawUrl || window.__puretubeBypassAll) return null;
+                        try {
+                            var url = new URL(rawUrl, window.location.origin);
+                            var host = (url.hostname || '').toLowerCase();
+                            if (host.indexOf('youtube.com') === -1) return null;
+                            if (url.pathname.indexOf('/playlist') === 0) {
+                                var listId = url.searchParams.get('list');
+                                return listId ? listId : null;
+                            }
+                        } catch (e) {}
+                        return null;
                     }
 
                     function measureBottomBar() {
@@ -299,7 +347,23 @@ class VideoClickBridge(
                             var anchor = target.closest('a[href]');
                             if (!anchor) return;
                             var href = anchor.getAttribute('href') || anchor.href;
-                            var videoId = extractVideoId(href);
+                            var fullHref = anchor.href || href;
+
+                            var playlistId = extractStandalonePlaylistId(fullHref);
+                            if (playlistId) {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                if (event.stopImmediatePropagation) {
+                                    event.stopImmediatePropagation();
+                                }
+                                pauseAllVideos();
+                                if (window.PureTubeBridge && window.PureTubeBridge.onPlaylistSelected) {
+                                    window.PureTubeBridge.onPlaylistSelected(fullHref);
+                                }
+                                return;
+                            }
+
+                            var videoId = extractVideoId(fullHref);
                             if (!shouldInterceptVideo(videoId)) return;
 
                             event.preventDefault();
@@ -309,7 +373,7 @@ class VideoClickBridge(
                             }
                             pauseAllVideos();
                             if (window.PureTubeBridge && window.PureTubeBridge.onVideoSelected) {
-                                window.PureTubeBridge.onVideoSelected(anchor.href || href);
+                                window.PureTubeBridge.onVideoSelected(fullHref);
                             }
                         }, true);
 
@@ -317,11 +381,20 @@ class VideoClickBridge(
                         history.pushState = function(state, title, url) {
                             var res = origPushState.apply(history, arguments);
                             if (url) {
-                                var nextId = extractVideoId(String(url));
-                                if (shouldInterceptVideo(nextId)) {
+                                var urlStr = String(url);
+                                var nextPlaylistId = extractStandalonePlaylistId(urlStr);
+                                if (nextPlaylistId) {
                                     pauseAllVideos();
-                                    if (window.PureTubeBridge && window.PureTubeBridge.onVideoSelected) {
-                                        window.PureTubeBridge.onVideoSelected(String(url));
+                                    if (window.PureTubeBridge && window.PureTubeBridge.onPlaylistSelected) {
+                                        window.PureTubeBridge.onPlaylistSelected(urlStr);
+                                    }
+                                } else {
+                                    var nextId = extractVideoId(urlStr);
+                                    if (shouldInterceptVideo(nextId)) {
+                                        pauseAllVideos();
+                                        if (window.PureTubeBridge && window.PureTubeBridge.onVideoSelected) {
+                                            window.PureTubeBridge.onVideoSelected(urlStr);
+                                        }
                                     }
                                 }
                             }

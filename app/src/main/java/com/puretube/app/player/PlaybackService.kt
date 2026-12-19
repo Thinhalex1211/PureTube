@@ -8,6 +8,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
@@ -37,6 +38,7 @@ import com.puretube.app.MainActivity
 import com.puretube.app.R
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
 
 /**
@@ -49,10 +51,14 @@ import java.util.concurrent.TimeUnit
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
+    private var forwardingPlayer: PureTubeForwardingPlayer? = null
     private var streamingHttpClient: OkHttpClient? = null
 
     @Volatile
     private var isBackgroundAudioMode: Boolean = false
+
+    @Volatile
+    private var isTransitioningQueueTrack: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -115,7 +121,18 @@ class PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        mediaSession = MediaSession.Builder(this, player)
+        val wrappedPlayer = PureTubeForwardingPlayer(
+            wrapped = player,
+            onSkipNext = {
+                mediaSession?.broadcastCustomCommand(COMMAND_ON_SKIP_NEXT, Bundle.EMPTY)
+            },
+            onSkipPrevious = {
+                mediaSession?.broadcastCustomCommand(COMMAND_ON_SKIP_PREVIOUS, Bundle.EMPTY)
+            }
+        )
+        forwardingPlayer = wrappedPlayer
+
+        mediaSession = MediaSession.Builder(this, wrappedPlayer)
             .setSessionActivity(sessionActivity)
             .setCallback(PureTubeSessionCallback())
             .build()
@@ -148,12 +165,13 @@ class PlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
-        if (!isBackgroundAudioMode ||
-            player == null ||
-            !player.playWhenReady ||
-            player.playbackState == Player.STATE_ENDED
-        ) {
+        val keepAliveInBackground = isBackgroundAudioMode && (
+            isTransitioningQueueTrack ||
+                (player != null && player.playWhenReady && player.playbackState != Player.STATE_ENDED)
+            )
+        if (!keepAliveInBackground) {
             isBackgroundAudioMode = false
+            isTransitioningQueueTrack = false
             clearForegroundAndNotifications()
             pauseAllPlayersAndStopSelf()
         }
@@ -161,7 +179,9 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         isBackgroundAudioMode = false
+        isTransitioningQueueTrack = false
         clearForegroundAndNotifications()
+        forwardingPlayer = null
         mediaSession?.run {
             player.release()
             release()
@@ -187,6 +207,7 @@ class PlaybackService : MediaSessionService() {
             val availableSessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
                 .buildUpon()
                 .add(COMMAND_SET_BACKGROUND_AUDIO_MODE)
+                .add(COMMAND_SYNC_QUEUE_STATE)
                 .build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(availableSessionCommands)
@@ -199,26 +220,44 @@ class PlaybackService : MediaSessionService() {
             customCommand: SessionCommand,
             args: Bundle
         ): ListenableFuture<SessionResult> {
-            if (customCommand.customAction == ACTION_SET_BACKGROUND_AUDIO_MODE) {
-                val enabled = args.getBoolean(EXTRA_BACKGROUND_AUDIO_ENABLED, false)
-                isBackgroundAudioMode = enabled
-                if (enabled) {
-                    val player = session.player
-                    if (player.playbackState == Player.STATE_ENDED) {
-                        player.seekTo(0L)
+            when (customCommand.customAction) {
+                ACTION_SET_BACKGROUND_AUDIO_MODE -> {
+                    val enabled = args.getBoolean(EXTRA_BACKGROUND_AUDIO_ENABLED, false)
+                    isBackgroundAudioMode = enabled
+                    if (enabled) {
+                        val player = session.player
+                        if (player.playbackState == Player.STATE_ENDED && !isTransitioningQueueTrack) {
+                            player.seekTo(0L)
+                        }
+                        player.playWhenReady = true
+                        if (player.playbackState == Player.STATE_READY ||
+                            player.playbackState == Player.STATE_BUFFERING
+                        ) {
+                            player.play()
+                        }
+                        onUpdateNotification(session, /* startInForegroundRequired = */ true)
+                    } else {
+                        isTransitioningQueueTrack = false
+                        clearForegroundAndNotifications()
+                        triggerNotificationUpdate()
                     }
-                    player.playWhenReady = true
-                    if (player.playbackState == Player.STATE_READY ||
-                        player.playbackState == Player.STATE_BUFFERING
-                    ) {
-                        player.play()
-                    }
-                    onUpdateNotification(session, /* startInForegroundRequired = */ true)
-                } else {
-                    clearForegroundAndNotifications()
-                    triggerNotificationUpdate()
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                 }
-                return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+
+                ACTION_SYNC_QUEUE_STATE -> {
+                    val canPrev = args.getBoolean(EXTRA_CAN_SKIP_PREVIOUS, false)
+                    val canNext = args.getBoolean(EXTRA_CAN_SKIP_NEXT, false)
+                    val transitioning = args.getBoolean(EXTRA_IS_TRANSITIONING_QUEUE, false)
+                    isTransitioningQueueTrack = transitioning
+                    forwardingPlayer?.setQueueCapabilities(
+                        canSkipPrevious = canPrev,
+                        canSkipNext = canNext
+                    )
+                    if (isBackgroundAudioMode && transitioning) {
+                        onUpdateNotification(session, /* startInForegroundRequired = */ true)
+                    }
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
             }
             return super.onCustomCommand(session, controller, customCommand, args)
         }
@@ -319,6 +358,102 @@ class PlaybackService : MediaSessionService() {
         override fun getSupportedTypes(): IntArray = delegate.supportedTypes
     }
 
+    private class PureTubeForwardingPlayer(
+        wrapped: Player,
+        private val onSkipNext: () -> Unit,
+        private val onSkipPrevious: () -> Unit
+    ) : ForwardingPlayer(wrapped) {
+
+        private val listeners = CopyOnWriteArraySet<Player.Listener>()
+
+        @Volatile
+        private var canSkipPrevious: Boolean = false
+
+        @Volatile
+        private var canSkipNext: Boolean = false
+
+        fun setQueueCapabilities(canSkipPrevious: Boolean, canSkipNext: Boolean) {
+            if (this.canSkipPrevious == canSkipPrevious && this.canSkipNext == canSkipNext) return
+            this.canSkipPrevious = canSkipPrevious
+            this.canSkipNext = canSkipNext
+            val updated = availableCommands
+            listeners.forEach { listener ->
+                listener.onAvailableCommandsChanged(updated)
+            }
+        }
+
+        override fun addListener(listener: Player.Listener) {
+            listeners.add(listener)
+            super.addListener(listener)
+        }
+
+        override fun removeListener(listener: Player.Listener) {
+            listeners.remove(listener)
+            super.removeListener(listener)
+        }
+
+        override fun getAvailableCommands(): Player.Commands {
+            val builder = super.getAvailableCommands().buildUpon()
+            if (canSkipPrevious) {
+                builder.add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                builder.add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            } else {
+                builder.remove(Player.COMMAND_SEEK_TO_PREVIOUS)
+                builder.remove(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            }
+            if (canSkipNext) {
+                builder.add(Player.COMMAND_SEEK_TO_NEXT)
+                builder.add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            } else {
+                builder.remove(Player.COMMAND_SEEK_TO_NEXT)
+                builder.remove(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            }
+            return builder.build()
+        }
+
+        override fun isCommandAvailable(command: Int): Boolean {
+            return when (command) {
+                Player.COMMAND_SEEK_TO_PREVIOUS,
+                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> canSkipPrevious
+                Player.COMMAND_SEEK_TO_NEXT,
+                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> canSkipNext
+                else -> super.isCommandAvailable(command)
+            }
+        }
+
+        override fun hasPreviousMediaItem(): Boolean = canSkipPrevious
+
+        override fun hasNextMediaItem(): Boolean = canSkipNext
+
+        override fun seekToPrevious() {
+            if (canSkipPrevious) {
+                onSkipPrevious()
+            } else {
+                super.seekTo(0L)
+            }
+        }
+
+        override fun seekToPreviousMediaItem() {
+            if (canSkipPrevious) {
+                onSkipPrevious()
+            } else {
+                super.seekTo(0L)
+            }
+        }
+
+        override fun seekToNext() {
+            if (canSkipNext) {
+                onSkipNext()
+            }
+        }
+
+        override fun seekToNextMediaItem() {
+            if (canSkipNext) {
+                onSkipNext()
+            }
+        }
+    }
+
     private class GatedMediaNotificationProvider(
         private val delegate: MediaNotification.Provider,
         private val isBackgroundAudioEnabled: () -> Boolean
@@ -366,6 +501,17 @@ class PlaybackService : MediaSessionService() {
         const val ACTION_SET_BACKGROUND_AUDIO_MODE = "com.puretube.app.action.SET_BACKGROUND_AUDIO_MODE"
         const val EXTRA_BACKGROUND_AUDIO_ENABLED = "puretube_background_audio_enabled"
         val COMMAND_SET_BACKGROUND_AUDIO_MODE = SessionCommand(ACTION_SET_BACKGROUND_AUDIO_MODE, Bundle.EMPTY)
+
+        const val ACTION_SYNC_QUEUE_STATE = "com.puretube.app.action.SYNC_QUEUE_STATE"
+        const val EXTRA_CAN_SKIP_PREVIOUS = "puretube_can_skip_prev"
+        const val EXTRA_CAN_SKIP_NEXT = "puretube_can_skip_next"
+        const val EXTRA_IS_TRANSITIONING_QUEUE = "puretube_is_transitioning_queue"
+        val COMMAND_SYNC_QUEUE_STATE = SessionCommand(ACTION_SYNC_QUEUE_STATE, Bundle.EMPTY)
+
+        const val ACTION_ON_SKIP_NEXT = "com.puretube.app.event.SKIP_NEXT"
+        const val ACTION_ON_SKIP_PREVIOUS = "com.puretube.app.event.SKIP_PREVIOUS"
+        val COMMAND_ON_SKIP_NEXT = SessionCommand(ACTION_ON_SKIP_NEXT, Bundle.EMPTY)
+        val COMMAND_ON_SKIP_PREVIOUS = SessionCommand(ACTION_ON_SKIP_PREVIOUS, Bundle.EMPTY)
 
         const val EXTRA_VIDEO_URL = "puretube_video_url"
         const val EXTRA_AUDIO_URL = "puretube_audio_url"

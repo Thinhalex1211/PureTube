@@ -59,10 +59,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAddCheck
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -76,18 +80,27 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -137,9 +150,16 @@ import com.puretube.app.R
 import com.puretube.app.data.extractor.CommentsUiState
 import com.puretube.app.data.extractor.RelatedVideoItem
 import com.puretube.app.data.extractor.VideoQualityOption
+import com.puretube.app.data.playlist.PlaylistRepository
+import com.puretube.app.data.playlist.PlaylistVideoItem
+import com.puretube.app.player.AutoplayCountdownState
 import com.puretube.app.player.PlaybackProgress
+import com.puretube.app.player.PlaybackQueueState
 import com.puretube.app.player.PlayerManager
 import com.puretube.app.player.PlayerUiState
+import com.puretube.app.player.RepeatMode
+import com.puretube.app.ui.playlist.AddToPlaylistSheet
+import com.puretube.app.ui.playlist.PlaylistThumbnail
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -172,11 +192,14 @@ data class DoubleTapSeekFeedback(
 @Composable
 fun NativePlayerScreen(
     playerManager: PlayerManager,
+    playlistRepository: PlaylistRepository,
     displayMode: PlayerDisplayMode,
     isClosingMini: Boolean,
     isInPipMode: Boolean,
     isLandscape: Boolean,
+    isAutoplayEnabled: Boolean,
     youtubeBottomBarHeightDp: Dp,
+    onToggleAutoplay: (Boolean) -> Unit,
     onMinimizeToMini: () -> Unit,
     onExpandFromMini: () -> Unit,
     onClosePlayer: () -> Unit,
@@ -188,12 +211,25 @@ fun NativePlayerScreen(
 ) {
     val uiState by playerManager.uiState.collectAsStateWithLifecycle()
     val commentsState by playerManager.commentsState.collectAsStateWithLifecycle()
+    val queueState by playerManager.queueState.collectAsStateWithLifecycle()
+    val autoplayCountdown by playerManager.autoplayCountdown.collectAsStateWithLifecycle()
+    val canSkipPrevious by playerManager.canSkipPrevious.collectAsStateWithLifecycle()
+    val canSkipNext by playerManager.canSkipNext.collectAsStateWithLifecycle()
+    val playlists by playlistRepository.playlists.collectAsStateWithLifecycle()
     val player by playerManager.player.collectAsStateWithLifecycle()
+
+    val isSavedInPlaylist = remember(playlists, uiState.videoId) {
+        uiState.videoId.isNotBlank() && playlists.any { pl ->
+            pl.items.any { it.videoId == uiState.videoId }
+        }
+    }
 
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
     var isScrubbing by remember { mutableStateOf(false) }
     var activeSheetPage by rememberSaveable { mutableStateOf<PlayerSheetPage?>(null) }
     var showCommentsSheet by rememberSaveable { mutableStateOf(false) }
+    var showAddToPlaylistSheet by rememberSaveable { mutableStateOf(false) }
+    var showQueueSheet by rememberSaveable { mutableStateOf(false) }
     var isDescriptionExpanded by rememberSaveable(uiState.videoId) { mutableStateOf(false) }
     var interactionTick by remember { mutableLongStateOf(0L) }
     var seekFeedback by remember { mutableStateOf<DoubleTapSeekFeedback?>(null) }
@@ -202,6 +238,8 @@ fun NativePlayerScreen(
         if (isInPipMode || displayMode != PlayerDisplayMode.EXPANDED) {
             activeSheetPage = null
             showCommentsSheet = false
+            showAddToPlaylistSheet = false
+            showQueueSheet = false
             seekFeedback = null
             isScrubbing = false
         }
@@ -240,6 +278,9 @@ fun NativePlayerScreen(
         uiState.isPlaying,
         activeSheetPage,
         showCommentsSheet,
+        showAddToPlaylistSheet,
+        showQueueSheet,
+        autoplayCountdown,
         isInPipMode,
         interactionTick
     ) {
@@ -249,6 +290,9 @@ fun NativePlayerScreen(
             uiState.isPlaying &&
             activeSheetPage == null &&
             !showCommentsSheet &&
+            !showAddToPlaylistSheet &&
+            !showQueueSheet &&
+            autoplayCountdown == null &&
             !isInPipMode
         ) {
             delay(CONTROLS_AUTO_HIDE_MS)
@@ -291,6 +335,11 @@ fun NativePlayerScreen(
     NativePlayerContent(
         uiState = uiState,
         commentsState = commentsState,
+        queueState = queueState,
+        autoplayCountdown = autoplayCountdown,
+        canSkipPrevious = canSkipPrevious,
+        canSkipNext = canSkipNext,
+        isSavedInPlaylist = isSavedInPlaylist,
         progressFlow = playerManager.progress,
         player = player,
         displayMode = displayMode,
@@ -319,6 +368,24 @@ fun NativePlayerScreen(
         onTogglePlayPause = {
             interactionTick++
             playerManager.togglePlayPause()
+        },
+        onSkipPrevious = {
+            interactionTick++
+            playerManager.skipToPrevious()
+        },
+        onSkipNext = {
+            interactionTick++
+            playerManager.skipToNext(fromAutoEnd = false)
+        },
+        onCancelAutoplay = playerManager::cancelAutoplayCountdown,
+        onPlayAutoplayNow = playerManager::playAutoplayNextNow,
+        onToggleShuffle = playerManager::toggleShuffle,
+        onCycleRepeat = playerManager::cycleRepeatMode,
+        onOpenQueueSheet = { showQueueSheet = true },
+        onOpenAddToPlaylist = {
+            if (uiState.videoId.isNotBlank() && !uiState.isLoadingStreams) {
+                showAddToPlaylistSheet = true
+            }
         },
         onSeekTo = { positionMs ->
             interactionTick++
@@ -353,6 +420,8 @@ fun NativePlayerScreen(
             controlsVisible = true
             seekFeedback = null
             showCommentsSheet = false
+            showAddToPlaylistSheet = false
+            showQueueSheet = false
             activeSheetPage = null
             interactionTick++
             playerManager.playVideo(related.videoId)
@@ -367,11 +436,16 @@ fun NativePlayerScreen(
             qualityOptions = uiState.qualityOptions,
             selectedQuality = uiState.selectedQuality,
             isLiveStream = uiState.isLiveStream,
+            isAutoplayEnabled = isAutoplayEnabled,
             currentSpeed = uiState.playbackSpeed,
             currentQualityLabel = qualityChipText(uiState.selectedQuality, uiState.isLiveStream),
             currentSpeedLabel = formatPlaybackSpeed(uiState.playbackSpeed),
             onSelectQuality = playerManager::selectQuality,
             onSelectSpeed = playerManager::setSpeed,
+            onToggleAutoplay = { enabled ->
+                interactionTick++
+                onToggleAutoplay(enabled)
+            },
             onSwitchToWebView = {
                 activeSheetPage = null
                 openWebViewFallback()
@@ -381,6 +455,37 @@ fun NativePlayerScreen(
                 activeSheetPage = null
                 interactionTick++
             }
+        )
+    }
+
+    if (!isInPipMode && displayMode == PlayerDisplayMode.EXPANDED && showAddToPlaylistSheet) {
+        val currentItem = PlaylistVideoItem(
+            videoId = uiState.videoId,
+            title = uiState.title.ifBlank { "Video YouTube" },
+            channelName = uiState.uploaderName.ifBlank { "YouTube" },
+            thumbnailUrl = uiState.thumbnailUrl
+                ?: "https://i.ytimg.com/vi/${uiState.videoId}/hqdefault.jpg",
+            durationSeconds = (uiState.durationMs / 1000L).coerceAtLeast(0L)
+        )
+        AddToPlaylistSheet(
+            videoItem = currentItem,
+            playlistRepository = playlistRepository,
+            onDismiss = { showAddToPlaylistSheet = false }
+        )
+    }
+
+    if (!isInPipMode && displayMode == PlayerDisplayMode.EXPANDED && showQueueSheet && queueState.isActive) {
+        PlaylistQueueBottomSheet(
+            queueState = queueState,
+            onToggleShuffle = playerManager::toggleShuffle,
+            onCycleRepeat = playerManager::cycleRepeatMode,
+            onSelectIndex = { index ->
+                showQueueSheet = false
+                controlsVisible = true
+                interactionTick++
+                playerManager.jumpToQueueIndex(index)
+            },
+            onDismiss = { showQueueSheet = false }
         )
     }
 
@@ -419,6 +524,11 @@ fun NativePlayerScreen(
 fun NativePlayerContent(
     uiState: PlayerUiState,
     commentsState: CommentsUiState,
+    queueState: PlaybackQueueState,
+    autoplayCountdown: AutoplayCountdownState?,
+    canSkipPrevious: Boolean,
+    canSkipNext: Boolean,
+    isSavedInPlaylist: Boolean,
     progressFlow: StateFlow<PlaybackProgress>,
     player: Player?,
     displayMode: PlayerDisplayMode,
@@ -439,6 +549,14 @@ fun NativePlayerContent(
     onExpandFromMini: () -> Unit,
     onClosePlayer: () -> Unit,
     onTogglePlayPause: () -> Unit,
+    onSkipPrevious: () -> Unit,
+    onSkipNext: () -> Unit,
+    onCancelAutoplay: () -> Unit,
+    onPlayAutoplayNow: () -> Unit,
+    onToggleShuffle: () -> Unit,
+    onCycleRepeat: () -> Unit,
+    onOpenQueueSheet: () -> Unit,
+    onOpenAddToPlaylist: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onOpenSpeedSheet: () -> Unit,
     onOpenSettingsSheet: () -> Unit,
@@ -685,9 +803,15 @@ fun NativePlayerContent(
                 PortraitVideoDetailsSection(
                     uiState = uiState,
                     commentsState = commentsState,
+                    queueState = queueState,
+                    isSavedInPlaylist = isSavedInPlaylist,
                     isDescriptionExpanded = isDescriptionExpanded,
                     onToggleDescription = onToggleDescription,
+                    onOpenAddToPlaylist = onOpenAddToPlaylist,
                     onOpenCommentsSheet = onOpenCommentsSheet,
+                    onToggleShuffle = onToggleShuffle,
+                    onCycleRepeat = onCycleRepeat,
+                    onOpenQueueSheet = onOpenQueueSheet,
                     onSelectRelatedVideo = onSelectRelatedVideo,
                     modifier = Modifier
                         .offset { IntOffset(0, statusBarTopPx + portraitVideoHeightPx) }
@@ -778,7 +902,8 @@ fun NativePlayerContent(
             controlsVisible &&
             !isActivelyDraggedDown &&
             !uiState.isLoadingStreams &&
-            uiState.errorMessage == null
+            uiState.errorMessage == null &&
+            autoplayCountdown == null
 
         Box(
             modifier = Modifier
@@ -951,10 +1076,14 @@ fun NativePlayerContent(
                     progressFlow = progressFlow,
                     isFullscreen = isLandscape,
                     isScrubbing = isScrubbing,
+                    canSkipPrevious = canSkipPrevious,
+                    canSkipNext = canSkipNext,
                     onKeepControlsAlive = onKeepControlsAlive,
                     onScrubStateChanged = onScrubStateChanged,
                     onTopLeftAction = if (isLandscape) onToggleOrientation else onMinimizeToMini,
                     onTogglePlayPause = onTogglePlayPause,
+                    onSkipPrevious = onSkipPrevious,
+                    onSkipNext = onSkipNext,
                     onSeekTo = onSeekTo,
                     onOpenSpeedSheet = onOpenSpeedSheet,
                     onOpenSettingsSheet = onOpenSettingsSheet,
@@ -962,6 +1091,22 @@ fun NativePlayerContent(
                     onEnterBackgroundAudioMode = onEnterBackgroundAudioMode,
                     onToggleOrientation = onToggleOrientation
                 )
+            }
+
+            AnimatedVisibility(
+                visible = !isInPipMode && !isMiniActive && autoplayCountdown != null,
+                enter = fadeIn(tween(durationMillis = 180)),
+                exit = fadeOut(tween(durationMillis = 160)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                autoplayCountdown?.let { countdown ->
+                    AutoplayCountdownOverlay(
+                        countdown = countdown,
+                        isFullscreen = isLandscape,
+                        onCancel = onCancelAutoplay,
+                        onPlayNow = onPlayAutoplayNow
+                    )
+                }
             }
 
             if (!isInPipMode && !isMiniActive && uiState.isLoadingStreams) {
@@ -991,10 +1136,14 @@ private fun YouTubeControlsOverlay(
     progressFlow: StateFlow<PlaybackProgress>,
     isFullscreen: Boolean,
     isScrubbing: Boolean,
+    canSkipPrevious: Boolean,
+    canSkipNext: Boolean,
     onKeepControlsAlive: () -> Unit,
     onScrubStateChanged: (Boolean) -> Unit,
     onTopLeftAction: () -> Unit,
     onTogglePlayPause: () -> Unit,
+    onSkipPrevious: () -> Unit,
+    onSkipNext: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onOpenSpeedSheet: () -> Unit,
     onOpenSettingsSheet: () -> Unit,
@@ -1154,26 +1303,73 @@ private fun YouTubeControlsOverlay(
             }
         }
 
-        // Center semi-transparent dark Play/Pause button (56.dp, animated Play <-> Pause morph + press scale)
-        Surface(
-            onClick = onTogglePlayPause,
-            interactionSource = playInteraction,
-            color = Color.Black.copy(alpha = 0.45f),
-            contentColor = Color.White,
-            shape = CircleShape,
-            modifier = Modifier
-                .size(56.dp)
-                .pressScale(playInteraction)
-                .align(Alignment.Center)
+        // Center row: compact Previous / Play-Pause / Next spaced comfortably away from double-tap outer edges
+        val prevInteraction = remember { MutableInteractionSource() }
+        val nextInteraction = remember { MutableInteractionSource() }
+        Row(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalArrangement = Arrangement.spacedBy(28.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                PlayPauseAnimatedIcon(
-                    isPlaying = uiState.isPlaying,
-                    isBuffering = uiState.isBuffering,
-                    iconSize = 32.dp,
-                    spinnerSize = 26.dp,
-                    spinnerStrokeWidth = 2.5.dp
-                )
+            Surface(
+                onClick = onSkipPrevious,
+                enabled = canSkipPrevious,
+                interactionSource = prevInteraction,
+                color = Color.Black.copy(alpha = if (canSkipPrevious) 0.42f else 0.18f),
+                contentColor = Color.White.copy(alpha = if (canSkipPrevious) 1f else 0.35f),
+                shape = CircleShape,
+                modifier = Modifier
+                    .size(44.dp)
+                    .pressScale(prevInteraction)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.SkipPrevious,
+                        contentDescription = "Bài trước",
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+
+            Surface(
+                onClick = onTogglePlayPause,
+                interactionSource = playInteraction,
+                color = Color.Black.copy(alpha = 0.45f),
+                contentColor = Color.White,
+                shape = CircleShape,
+                modifier = Modifier
+                    .size(56.dp)
+                    .pressScale(playInteraction)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    PlayPauseAnimatedIcon(
+                        isPlaying = uiState.isPlaying,
+                        isBuffering = uiState.isBuffering,
+                        iconSize = 32.dp,
+                        spinnerSize = 26.dp,
+                        spinnerStrokeWidth = 2.5.dp
+                    )
+                }
+            }
+
+            Surface(
+                onClick = onSkipNext,
+                enabled = canSkipNext,
+                interactionSource = nextInteraction,
+                color = Color.Black.copy(alpha = if (canSkipNext) 0.42f else 0.18f),
+                contentColor = Color.White.copy(alpha = if (canSkipNext) 1f else 0.35f),
+                shape = CircleShape,
+                modifier = Modifier
+                    .size(44.dp)
+                    .pressScale(nextInteraction)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.SkipNext,
+                        contentDescription = "Bài tiếp theo",
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
             }
         }
 
@@ -1791,9 +1987,15 @@ private fun DoubleTapSeekHalfRipple(
 private fun PortraitVideoDetailsSection(
     uiState: PlayerUiState,
     commentsState: CommentsUiState,
+    queueState: PlaybackQueueState,
+    isSavedInPlaylist: Boolean,
     isDescriptionExpanded: Boolean,
     onToggleDescription: () -> Unit,
+    onOpenAddToPlaylist: () -> Unit,
     onOpenCommentsSheet: () -> Unit,
+    onToggleShuffle: () -> Unit,
+    onCycleRepeat: () -> Unit,
+    onOpenQueueSheet: () -> Unit,
     onSelectRelatedVideo: (RelatedVideoItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1954,6 +2156,41 @@ private fun PortraitVideoDetailsSection(
                                         )
                                     }
                                 }
+                                Surface(
+                                    onClick = onOpenAddToPlaylist,
+                                    color = if (isSavedInPlaylist) {
+                                        PlayerAccentRed.copy(alpha = 0.22f)
+                                    } else {
+                                        ActionChipBackground
+                                    },
+                                    contentColor = Color.White,
+                                    shape = RoundedCornerShape(20.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .heightIn(min = 38.dp)
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isSavedInPlaylist) {
+                                                Icons.AutoMirrored.Rounded.PlaylistAddCheck
+                                            } else {
+                                                Icons.AutoMirrored.Rounded.PlaylistAdd
+                                            },
+                                            contentDescription = null,
+                                            tint = if (isSavedInPlaylist) PlayerAccentRed else Color.White,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = if (isSavedInPlaylist) "Đã lưu" else "Lưu",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1970,6 +2207,20 @@ private fun PortraitVideoDetailsSection(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 10.dp)
             )
+        }
+
+        if (queueState.isActive) {
+            item(key = "playlist_queue_card") {
+                PlaylistQueueCard(
+                    queueState = queueState,
+                    onToggleShuffle = onToggleShuffle,
+                    onCycleRepeat = onCycleRepeat,
+                    onClick = onOpenQueueSheet,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+            }
         }
 
         item(key = "related_header") {
@@ -2379,6 +2630,346 @@ private fun CompactVideoErrorOverlay(
                             text = "WebView dự phòng",
                             color = Color.White
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoplayCountdownOverlay(
+    countdown: AutoplayCountdownState,
+    isFullscreen: Boolean,
+    onCancel: () -> Unit,
+    onPlayNow: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.84f))
+            .then(if (isFullscreen) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = "Tiếp theo trong ${countdown.remainingSeconds} giây...",
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White.copy(alpha = 0.92f)
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth(0.92f)
+            ) {
+                PlaylistThumbnail(
+                    thumbnailUrl = countdown.nextVideo.thumbnailUrl,
+                    durationSeconds = countdown.nextVideo.durationSeconds,
+                    modifier = Modifier
+                        .width(if (isFullscreen) 136.dp else 108.dp)
+                        .aspectRatio(16f / 9f)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = countdown.nextVideo.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = countdown.nextVideo.channelName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedMetadataColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(
+                    onClick = onCancel,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = Color.White.copy(alpha = 0.16f),
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.heightIn(min = 42.dp)
+                ) {
+                    Text(text = "Hủy")
+                }
+                Button(
+                    onClick = onPlayNow,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PlayerAccentRed,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.heightIn(min = 42.dp)
+                ) {
+                    Text(text = "Phát ngay")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaylistQueueCard(
+    queueState: PlaybackQueueState,
+    onToggleShuffle: () -> Unit,
+    onCycleRepeat: () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        color = CardSurfaceColor,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                contentDescription = null,
+                tint = PlayerAccentRed,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = queueState.playlistName.ifBlank { "Danh sách phát" },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${queueState.currentIndex + 1} / ${queueState.queueItems.size} • Chạm để xem hàng đợi",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = MutedMetadataColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onToggleShuffle,
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Shuffle,
+                    contentDescription = "Trộn bài",
+                    tint = if (queueState.isShuffleEnabled) PlayerAccentRed else MutedMetadataColor,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            IconButton(
+                onClick = onCycleRepeat,
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = if (queueState.repeatMode == RepeatMode.ONE) {
+                        Icons.Rounded.RepeatOne
+                    } else {
+                        Icons.Rounded.Repeat
+                    },
+                    contentDescription = when (queueState.repeatMode) {
+                        RepeatMode.OFF -> "Lặp lại: Tắt"
+                        RepeatMode.ALL -> "Lặp lại: Danh sách"
+                        RepeatMode.ONE -> "Lặp lại: 1 bài"
+                    },
+                    tint = if (queueState.repeatMode != RepeatMode.OFF) {
+                        PlayerAccentRed
+                    } else {
+                        MutedMetadataColor
+                    },
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlaylistQueueBottomSheet(
+    queueState: PlaybackQueueState,
+    onToggleShuffle: () -> Unit,
+    onCycleRepeat: () -> Unit,
+    onSelectIndex: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = queueState.currentIndex.coerceAtLeast(0)
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF18181E),
+        contentColor = Color.White
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.78f)
+                .navigationBarsPadding()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = queueState.playlistName.ifBlank { "Hàng đợi phát" },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${queueState.currentIndex + 1} / ${queueState.queueItems.size} video",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = MutedMetadataColor
+                    )
+                }
+                IconButton(
+                    onClick = onToggleShuffle,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shuffle,
+                        contentDescription = "Trộn bài",
+                        tint = if (queueState.isShuffleEnabled) PlayerAccentRed else MutedMetadataColor
+                    )
+                }
+                IconButton(
+                    onClick = onCycleRepeat,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Icon(
+                        imageVector = if (queueState.repeatMode == RepeatMode.ONE) {
+                            Icons.Rounded.RepeatOne
+                        } else {
+                            Icons.Rounded.Repeat
+                        },
+                        contentDescription = "Chế độ lặp lại",
+                        tint = if (queueState.repeatMode != RepeatMode.OFF) {
+                            PlayerAccentRed
+                        } else {
+                            MutedMetadataColor
+                        }
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Đóng hàng đợi",
+                        tint = Color.White
+                    )
+                }
+            }
+
+            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                itemsIndexed(
+                    items = queueState.queueItems,
+                    key = { index, item -> "${item.videoId}_$index" }
+                ) { index, item ->
+                    val isCurrent = index == queueState.currentIndex
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (isCurrent) PlayerAccentRed.copy(alpha = 0.14f) else Color.Transparent
+                            )
+                            .clickable(role = Role.Button) { onSelectIndex(index) }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.width(22.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isCurrent) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = "Đang phát",
+                                    tint = PlayerAccentRed,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = "${index + 1}",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    color = MutedMetadataColor
+                                )
+                            }
+                        }
+                        PlaylistThumbnail(
+                            thumbnailUrl = item.thumbnailUrl,
+                            durationSeconds = item.durationSeconds,
+                            modifier = Modifier
+                                .width(104.dp)
+                                .aspectRatio(16f / 9f)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isCurrent) Color.White else Color.White.copy(alpha = 0.90f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = item.channelName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MutedMetadataColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

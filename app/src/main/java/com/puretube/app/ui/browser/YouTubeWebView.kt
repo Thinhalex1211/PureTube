@@ -44,6 +44,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Settings
@@ -110,6 +111,7 @@ import kotlinx.coroutines.launch
  */
 class YouTubeWebViewController(
     private val onOpenNativePlayer: (videoId: String, watchUrl: String) -> Unit,
+    private val onOpenPlaylist: (playlistId: String, playlistUrl: String) -> Unit = { _, _ -> },
     private val onWebViewPlaybackActivated: () -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -167,6 +169,9 @@ class YouTubeWebViewController(
         onVideoSelected = { videoId, watchUrl ->
             isNativePlayerActive = true
             onOpenNativePlayer(videoId, watchUrl)
+        },
+        onPlaylistSelected = { playlistId, playlistUrl ->
+            onOpenPlaylist(playlistId, playlistUrl)
         },
         onBottomBarHeightChanged = { heightDp ->
             _bottomBarHeightDp.value = heightDp
@@ -466,6 +471,16 @@ class YouTubeWebViewController(
         syncNavigationState(view)
         injectScripts(view)
 
+        if (url != null &&
+            !latestDefaultWebViewPlayback &&
+            StreamRepository.isStandalonePlaylistUrl(url)
+        ) {
+            val plId = StreamRepository.extractPlaylistId(url) ?: return
+            pauseWebVideos()
+            onOpenPlaylist(plId, "https://www.youtube.com/playlist?list=$plId")
+            return
+        }
+
         val videoId = url?.let { StreamRepository.extractVideoId(it) } ?: return
         if (latestDefaultWebViewPlayback) {
             onWebViewPlaybackActivated()
@@ -481,7 +496,7 @@ class YouTubeWebViewController(
         if (!isNativePlayerActive) {
             pauseWebVideos()
             isNativePlayerActive = true
-            onOpenNativePlayer(videoId, "https://m.youtube.com/watch?v=$videoId")
+            onOpenNativePlayer(videoId, url)
         }
     }
 
@@ -572,9 +587,12 @@ fun YouTubeBrowserScreen(
     updateChecker: AppUpdateChecker,
     hideShorts: Boolean,
     defaultWebViewPlayback: Boolean,
+    autoplayEnabled: Boolean,
     isObscuredByPlayer: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
     onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
+    onToggleAutoplay: (Boolean) -> Unit,
+    onOpenPlaylists: () -> Unit,
     onReturnToNativePlayer: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -606,6 +624,7 @@ fun YouTubeBrowserScreen(
             BrowserTopBar(
                 isFallbackMode = fallbackVideoId != null,
                 isDefaultWebViewMode = defaultWebViewPlayback,
+                onOpenPlaylists = onOpenPlaylists,
                 onOpenSettings = { showSettingsSheet = true }
             )
 
@@ -695,8 +714,10 @@ fun YouTubeBrowserScreen(
             updateChecker = updateChecker,
             hideShorts = hideShorts,
             defaultWebViewPlayback = defaultWebViewPlayback,
+            autoplayEnabled = autoplayEnabled,
             onToggleHideShorts = onToggleHideShorts,
             onToggleDefaultWebViewPlayback = onToggleDefaultWebViewPlayback,
+            onToggleAutoplay = onToggleAutoplay,
             onDismiss = { showSettingsSheet = false }
         )
     }
@@ -768,7 +789,16 @@ private fun configureYouTubeWebView(
                 return false
             }
 
-            val videoId = StreamRepository.extractVideoId(uri.toString())
+            val urlStr = uri.toString()
+            if (StreamRepository.isStandalonePlaylistUrl(urlStr) &&
+                !controller.isDefaultWebViewPlaybackEnabled()
+            ) {
+                controller.pauseWebVideos()
+                controller.bridge.onPlaylistSelected(urlStr)
+                return true
+            }
+
+            val videoId = StreamRepository.extractVideoId(urlStr)
             if (videoId != null) {
                 if (controller.isDefaultWebViewPlaybackEnabled()) {
                     controller.notifyWebViewWatchNavigated()
@@ -776,7 +806,7 @@ private fun configureYouTubeWebView(
                 }
                 if (videoId != controller.fallbackVideoId.value) {
                     controller.pauseWebVideos()
-                    controller.bridge.onVideoSelected(uri.toString())
+                    controller.bridge.onVideoSelected(urlStr)
                     return true
                 }
             }
@@ -813,6 +843,7 @@ private fun configureYouTubeWebView(
 private fun BrowserTopBar(
     isFallbackMode: Boolean,
     isDefaultWebViewMode: Boolean,
+    onOpenPlaylists: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Surface(
@@ -859,6 +890,17 @@ private fun BrowserTopBar(
             }
 
             Spacer(modifier = Modifier.weight(1f))
+
+            IconButton(
+                onClick = onOpenPlaylists,
+                modifier = Modifier.size(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                    contentDescription = "Danh sách phát",
+                    tint = Color.White
+                )
+            }
 
             IconButton(
                 onClick = onOpenSettings,
@@ -933,8 +975,10 @@ private fun PureTubeSettingsSheet(
     updateChecker: AppUpdateChecker,
     hideShorts: Boolean,
     defaultWebViewPlayback: Boolean,
+    autoplayEnabled: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
     onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
+    onToggleAutoplay: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -974,6 +1018,13 @@ private fun PureTubeSettingsSheet(
                     color = Color.White
                 )
             }
+
+            SettingsSwitchCard(
+                title = "Tự động phát video kế tiếp",
+                subtitle = "Tự chuyển sang video đề xuất hoặc bài tiếp theo khi kết thúc",
+                checked = autoplayEnabled,
+                onCheckedChange = onToggleAutoplay
+            )
 
             SettingsSwitchCard(
                 title = "Ẩn tab & mục Shorts",
