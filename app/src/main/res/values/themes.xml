@@ -1,11 +1,11 @@
 <resources>
     <style name="Theme.PureTube" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#0B0A10</item>
+        <item name="android:windowBackground">#090A0F</item>
     </style>
 
     <style name="Theme.PureTube.Starting" parent="Theme.SplashScreen">
-        <item name="windowSplashScreenBackground">#0B0A10</item>
-        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_puretube_prism_logo</item>
+        <item name="windowSplashScreenBackground">#090A0F</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_neyako_logo</item>
         <item name="postSplashScreenTheme">@style/Theme.PureTube</item>
     </style>
 </resources>

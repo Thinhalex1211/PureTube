@@ -928,7 +928,7 @@ private fun configureYouTubeWebView(
     cookieManager.setAcceptCookie(true)
     cookieManager.setAcceptThirdPartyCookies(webView, true)
 
-    webView.setBackgroundColor(AndroidColor.parseColor("#0B0A10"))
+    webView.setBackgroundColor(AndroidColor.parseColor("#090A0F"))
 
     webView.settings.apply {
         javaScriptEnabled = true
@@ -1099,7 +1099,7 @@ private fun PureTubeTopBar(
                         ) {
                             if (searchValue.text.isEmpty()) {
                                 Text(
-                                    text = "Tìm kiếm trên PureTube...",
+                                    text = "Tìm kiếm trên Neyako YT...",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = BrowserMutedText,
                                     maxLines = 1,
@@ -1166,17 +1166,37 @@ private fun PureTubeTopBar(
                             contentAlignment = Alignment.Center
                         ) {
                             Image(
-                                painter = painterResource(id = R.drawable.ic_puretube_prism_logo),
+                                painter = painterResource(id = R.drawable.ic_neyako_logo),
                                 contentDescription = null,
-                                modifier = Modifier.requiredSize(50.dp)
+                                modifier = Modifier.requiredSize(52.dp)
                             )
                         }
-                        Text(
-                            text = "PureTube",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = "Neyako",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFF8FAFC)
+                            )
+                            Surface(
+                                color = BrowserAccentRed,
+                                shape = RoundedCornerShape(5.dp)
+                            ) {
+                                Text(
+                                    text = "YT",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 11.sp,
+                                        letterSpacing = 0.4.sp
+                                    ),
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
                     }
 
                     if (isFallbackMode || isDefaultWebViewMode) {
@@ -1223,7 +1243,7 @@ private fun PureTubeTopBar(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
-                            contentDescription = "Cài đặt PureTube",
+                            contentDescription = "Cài đặt Neyako YT",
                             tint = Color.White
                         )
                     }
@@ -1419,7 +1439,7 @@ private fun PureTubeSettingsSheet(
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = "Cài đặt PureTube",
+                    text = "Cài đặt Neyako YT",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White
@@ -1578,7 +1598,7 @@ private fun PureTubeSettingsSheet(
             textContentColor = Color.White,
             title = {
                 Text(
-                    text = "Có bản cập nhật mới (${availableRelease.tagName})",
+                    text = "Neyako YT có bản cập nhật mới (${availableRelease.tagName})",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -1642,7 +1662,7 @@ private fun PureTubeSettingsSheet(
 
 private val BrowserSurfaceDark = Color(0xFF121216)
 private val SheetDarkSurface = Color(0xFF18181E)
-private val BrowserAccentRed = Color(0xFFFF3B30)
+private val BrowserAccentRed = Color(0xFFFF1E42)
 private val BrowserMutedText = Color(0xFFB8B8C2)
 
 @Composable

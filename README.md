@@ -1,6 +1,6 @@
-# PureTube
+# Neyako YT
 
-Ứng dụng Android Native xem YouTube không quảng cáo dành cho nhu cầu cá nhân và nhóm nhỏ, kết hợp **WebView** (duyệt nội dung, tìm kiếm, đăng nhập tài khoản Google trực tiếp không cần MicroG) với **AndroidX Media3** (trình phát video gốc mượt, nhẹ và hỗ trợ tốc độ cao `1x–8x`).
+Ứng dụng Android Native xem YouTube không quảng cáo dành cho nhu cầu cá nhân và nhóm nhỏ, kết hợp **WebView** (duyệt nội dung, tìm kiếm, đăng nhập tài khoản Google trực tiếp không cần MicroG) với **AndroidX Media3** (trình phát video gốc mượt, nhẹ và hỗ trợ tốc độ cao `1x–8x`). *(Gói nội bộ `com.puretube.app` và khóa ký được giữ nguyên để cài đè liền mạch từ các bản PureTube cũ.)*
 
 [![Latest Release](https://img.shields.io/github/v/release/Thinhalex1211/PureTube?label=Download%20Release%20APK&style=for-the-badge)](https://github.com/Thinhalex1211/PureTube/releases/latest)
 ![Platform](https://img.shields.io/badge/Platform-Android%208.0%2B%20(API%2026--35)-3DDC84?style=for-the-badge&logo=android&logoColor=white)
@@ -26,9 +26,9 @@
 ## Tải về & Cài đặt (Android)
 
 1. Mở trang **[Releases mới nhất](https://github.com/Thinhalex1211/PureTube/releases/latest)** trên điện thoại.
-2. Tải tệp **`PureTube-v*.apk`** (bản **Release APK chính thức**) về máy.
+2. Tải tệp **`NeyakoYT-v*.apk`** (bản **Release APK chính thức**) về máy.
 3. Mở tệp APK vừa tải và chọn **Cài đặt** *(bật "Cho phép cài ứng dụng từ nguồn không xác định" nếu Android yêu cầu)*.
-4. Khi có bản cập nhật mới (hoặc bấm **Kiểm tra cập nhật** trong phần Cài đặt của app), chỉ cần tải tệp `PureTube-v*.apk` mới và bấm **Cập nhật** trực tiếp — giữ nguyên phiên đăng nhập Google và toàn bộ tùy chỉnh cá nhân *(lưu ý: nếu máy đang cài bản Debug cũ `<= v1.0.7`, cần gỡ một lần duy nhất trước khi lên bản Release chính thức)*.
+4. Khi có bản cập nhật mới (hoặc bấm **Kiểm tra cập nhật** trong phần Cài đặt của app), chỉ cần tải tệp `NeyakoYT-v*.apk` mới và bấm **Cập nhật** trực tiếp — giữ nguyên phiên đăng nhập Google, danh sách phát cá nhân và toàn bộ tùy chỉnh cũ *(lưu ý: nếu máy đang cài bản Debug cũ `<= v1.0.7`, cần gỡ một lần duy nhất trước khi lên bản Release chính thức)*.
 
 ---
 
@@ -101,4 +101,4 @@ Phiên bản ứng dụng dùng định dạng `MAJOR.MINOR.PATCH` và được 
 
 ## Lưu ý
 
-Dự án được xây dựng phục vụ mục đích học tập và sử dụng cá nhân. PureTube không liên kết và không được xác nhận bởi YouTube hay Google LLC.
+Dự án được xây dựng phục vụ mục đích học tập và sử dụng cá nhân. Neyako YT không liên kết và không được xác nhận bởi YouTube hay Google LLC.

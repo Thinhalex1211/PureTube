@@ -47,7 +47,7 @@ class AppUpdateChecker(
         val request = Request.Builder()
             .url(LATEST_RELEASE_API_URL)
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "PureTube-Android/$currentVersionName")
+            .header("User-Agent", "NeyakoYT-Android/$currentVersionName")
             .get()
             .build()
 

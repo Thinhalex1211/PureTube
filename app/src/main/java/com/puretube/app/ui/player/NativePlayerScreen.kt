@@ -1233,7 +1233,7 @@ private fun YouTubeControlsOverlay(
                         .padding(end = 8.dp)
                 ) {
                     Text(
-                        text = uiState.title.ifBlank { "PureTube" },
+                        text = uiState.title.ifBlank { "Neyako YT" },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,

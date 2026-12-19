@@ -163,13 +163,13 @@ class MainActivity : ComponentActivity() {
 
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    primary = Color(0xFFFF2A4B),
-                    background = Color(0xFF0B0A10),
+                    primary = Color(0xFFFF1E42),
+                    background = Color(0xFF090A0F),
                     surface = Color(0xFF121216)
                 )
             ) {
                 Surface(
-                    color = Color(0xFF0B0A10),
+                    color = Color(0xFF090A0F),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {

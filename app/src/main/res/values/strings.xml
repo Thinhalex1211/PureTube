@@ -1,3 +1,4 @@
 <resources>
-    <string name="app_name">PureTube</string>
+    <string name="app_name">Neyako YT</string>
+    <string name="media_notification_channel_name">Neyako YT - Phát âm thanh nền</string>
 </resources>

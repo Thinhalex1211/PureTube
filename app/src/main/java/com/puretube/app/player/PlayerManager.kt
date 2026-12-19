@@ -1243,7 +1243,7 @@ class PlayerManager(
             .setUri(uri)
             .setMediaMetadata(
                 MediaMetadata.Builder()
-                    .setTitle(title)
+                    .setTitle(title.ifBlank { "Neyako YT" })
                     .setArtist(uploaderName)
                     .setArtworkUri(artworkUri)
                     .setExtras(extras)

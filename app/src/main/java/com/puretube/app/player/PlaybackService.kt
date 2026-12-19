@@ -136,9 +136,12 @@ class PlaybackService : MediaSessionService() {
             }
         })
 
-        val defaultProvider = DefaultMediaNotificationProvider(this).apply {
-            setSmallIcon(R.drawable.ic_stat_puretube)
-        }
+        val defaultProvider = DefaultMediaNotificationProvider.Builder(this)
+            .setChannelName(R.string.media_notification_channel_name)
+            .build()
+            .apply {
+                setSmallIcon(R.drawable.ic_stat_neyako)
+            }
         setMediaNotificationProvider(
             GatedMediaNotificationProvider(
                 delegate = defaultProvider,

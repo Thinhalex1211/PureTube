@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build-release-apk:
-    name: Build PureTube Release APK
+    name: Build Neyako YT Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -67,7 +67,7 @@ jobs:
 
           EXPECTED_VERSION_CODE="$(./gradlew -q :app:printVersionCode -PappVersionName="$RELEASE_VERSION" --no-daemon | tr -d '\r\n' | tail -n 1)"
           TAG="v${RELEASE_VERSION}"
-          APK_NAME="PureTube-${TAG}.apk"
+          APK_NAME="NeyakoYT-${TAG}.apk"
 
           echo "Resolved base=${BASE_SOURCE} -> release=${RELEASE_VERSION} (versionCode=${EXPECTED_VERSION_CODE}, tag=${TAG})"
           echo "release_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
@@ -130,7 +130,7 @@ jobs:
       - name: Upload Release APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PureTube-${{ steps.apk.outputs.tag }}
+          name: NeyakoYT-${{ steps.apk.outputs.tag }}
           path: ${{ steps.apk.outputs.apk_path }}
 
       - name: Publish Release APK to GitHub Releases
@@ -139,7 +139,7 @@ jobs:
         run: |
           TAG="${{ steps.apk.outputs.tag }}"
           APK_PATH="${{ steps.apk.outputs.apk_path }}"
-          TITLE="PureTube ${TAG}"
+          TITLE="Neyako YT ${TAG}"
           BODY="Bản phát hành chính thức **${TITLE}** (\`versionCode ${{ steps.version.outputs.version_code }}\`, Release APK ký cố định để cập nhật trực tiếp).
 
           ### Hướng dẫn cài đặt / cập nhật
