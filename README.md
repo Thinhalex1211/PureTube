@@ -83,6 +83,22 @@ Tệp Release APK đầu ra sẽ nằm tại `app/build/outputs/apk/release/app-
 
 ---
 
+## Quy tắc đánh số phiên bản tự động (Auto Semantic Rollover)
+
+Phiên bản ứng dụng dùng định dạng `MAJOR.MINOR.PATCH` và được quản lý tập trung trong [app/build.gradle.kts](app/build.gradle.kts) + [.github/workflows/build-apk.yml](.github/workflows/build-apk.yml):
+
+- **Tăng phiên bản thường:** `PATCH + 1` mỗi lần phát hành mới.
+- **Ngưỡng cuộn `PATCH` (`>= 15`):** `PATCH` về `0` và `MINOR + 1` (ví dụ `1.0.15 → 1.1.0`, `1.1.15 → 1.2.0`).
+- **Ngưỡng cuộn `MINOR` (`>= 9` khi `PATCH >= 15`):** `MINOR = 0`, `PATCH = 0`, `MAJOR + 1` (ví dụ `1.9.15 → 2.0.0`).
+- **Công thức `versionCode`:** `MAJOR * 10000 + MINOR * 100 + PATCH` (ví dụ `1.0.11 → 10011`, `1.0.15 → 10015`, `1.1.0 → 10100`, `2.0.0 → 20000`), luôn tăng đơn điệu tuyệt đối.
+- **Truyền phiên bản khi build:** `./gradlew assembleRelease -PappVersionName=1.0.12` (GitHub Actions tự lấy tag mới nhất, tính bản kế tiếp qua `./gradlew -q :app:printNextVersion`, truyền `-PappVersionName`, và kiểm chứng `output-metadata.json` khớp tag & tên tệp APK trước khi xuất bản).
+- **Lệnh kiểm thử & xem phiên bản:**
+  - `.\gradlew.bat verifyVersionRollover`
+  - `.\gradlew.bat -q printNextVersion -PbaseVersion=1.0.15`
+  - `.\gradlew.bat -q printVersionCode -PappVersionName=1.1.0`
+
+---
+
 ## Lưu ý
 
 Dự án được xây dựng phục vụ mục đích học tập và sử dụng cá nhân. PureTube không liên kết và không được xác nhận bởi YouTube hay Google LLC.
