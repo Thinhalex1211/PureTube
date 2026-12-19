@@ -8,6 +8,7 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -123,6 +124,7 @@ import com.puretube.app.BuildConfig
 import com.puretube.app.R
 import com.puretube.app.data.adblock.AdBlockFilter
 import com.puretube.app.data.adblock.CosmeticCss
+import com.puretube.app.data.extractor.InitialVideoPreview
 import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.data.updater.AppUpdateChecker
 import com.puretube.app.data.updater.UpdateCheckResult
@@ -139,7 +141,7 @@ import kotlinx.coroutines.launch
  * SPA navigation interception, WebView Fallback mode, and cookie persistence.
  */
 class YouTubeWebViewController(
-    private val onOpenNativePlayer: (videoId: String, watchUrl: String) -> Unit,
+    private val onOpenNativePlayer: (InitialVideoPreview) -> Unit,
     private val onOpenPlaylist: (playlistId: String, playlistUrl: String) -> Unit = { _, _ -> },
     private val onWebViewPlaybackActivated: () -> Unit = {}
 ) {
@@ -201,9 +203,9 @@ class YouTubeWebViewController(
     val lastSearchQuery: StateFlow<String> = _lastSearchQuery.asStateFlow()
 
     val bridge = VideoClickBridge(
-        onVideoSelected = { videoId, watchUrl ->
+        onVideoSelected = { preview ->
             isNativePlayerActive = true
-            onOpenNativePlayer(videoId, watchUrl)
+            onOpenNativePlayer(preview)
         },
         onPlaylistSelected = { playlistId, playlistUrl ->
             onOpenPlaylist(playlistId, playlistUrl)
@@ -587,7 +589,14 @@ class YouTubeWebViewController(
         if (!isNativePlayerActive) {
             pauseWebVideos()
             isNativePlayerActive = true
-            onOpenNativePlayer(videoId, url)
+            onOpenNativePlayer(
+                InitialVideoPreview(
+                    videoId = videoId,
+                    watchUrl = url,
+                    thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                    clickedAtElapsedMs = SystemClock.elapsedRealtime()
+                )
+            )
         }
     }
 

@@ -3,15 +3,21 @@ package com.puretube.app.data.extractor
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.os.Build
+import android.util.Log
 import androidx.core.text.HtmlCompat
 import com.puretube.app.data.playlist.PlaylistVideoItem
 import com.puretube.app.data.playlist.RemotePlaylistData
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.Image
 import org.schabi.newpipe.extractor.MediaFormat
@@ -35,7 +41,34 @@ import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Lightweight preview metadata captured immediately at click time so the player displays
+ * the real thumbnail, title, and channel before stream extraction completes.
+ */
+data class InitialVideoPreview(
+    val videoId: String,
+    val watchUrl: String = "",
+    val title: String = "",
+    val uploaderName: String = "",
+    val thumbnailUrl: String? = null,
+    val clickedAtElapsedMs: Long = 0L
+)
+
+/**
+ * Result of [StreamRepository.loadStreamsWithMeta] indicating whether data came from RAM LRU cache.
+ */
+data class StreamLoadOutcome(
+    val state: StreamExtractionState,
+    val fromCache: Boolean
+)
+
+private data class CachedStreamEntry(
+    val data: ExtractedStreamData,
+    val cachedAtMs: Long
+)
 
 /**
  * Represents a playable quality choice extracted for a YouTube video.
@@ -117,25 +150,58 @@ sealed interface StreamExtractionState {
  * paired with the best original-track `audioStream`, while keeping muxed `videoStreams` as fallback.
  */
 class StreamRepository(
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val nowMsProvider: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
+    private val repoScope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val _extractionState = MutableStateFlow<StreamExtractionState>(StreamExtractionState.Idle)
     val extractionState: StateFlow<StreamExtractionState> = _extractionState.asStateFlow()
 
     private val latestRequestToken = AtomicLong(0L)
     private val hasHardwareAv1Decoder: Boolean by lazy { detectHardwareAv1Support() }
 
+    private val cacheLock = Any()
+    private val streamCache = object : LinkedHashMap<String, CachedStreamEntry>(
+        MAX_CACHE_ENTRIES,
+        0.75f,
+        /* accessOrder = */ true
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, CachedStreamEntry>?
+        ): Boolean = size > MAX_CACHE_ENTRIES
+    }
+    private val inFlightExtractions = ConcurrentHashMap<String, Deferred<Result<ExtractedStreamData>>>()
+
     suspend fun loadStreams(videoIdOrUrl: String): StreamExtractionState {
+        return loadStreamsWithMeta(videoIdOrUrl, forceRefresh = false).state
+    }
+
+    suspend fun loadStreamsWithMeta(
+        videoIdOrUrl: String,
+        forceRefresh: Boolean = false
+    ): StreamLoadOutcome {
         val videoId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
         val watchUrl = buildWatchUrl(videoIdOrUrl, videoId)
         val requestToken = latestRequestToken.incrementAndGet()
+
+        if (!forceRefresh) {
+            getCachedStream(videoId)?.let { cached ->
+                val hitState = StreamExtractionState.Success(cached)
+                if (latestRequestToken.get() == requestToken) {
+                    _extractionState.value = hitState
+                }
+                return StreamLoadOutcome(state = hitState, fromCache = true)
+            }
+        } else {
+            invalidate(videoId)
+        }
 
         _extractionState.value = StreamExtractionState.Loading(
             videoId = videoId,
             watchUrl = watchUrl
         )
 
-        val result = extractStreams(videoIdOrUrl)
+        val result = extractStreams(videoIdOrUrl, forceRefresh = forceRefresh)
         val nextState = result.fold(
             onSuccess = { StreamExtractionState.Success(it) },
             onFailure = { error ->
@@ -152,18 +218,101 @@ class StreamRepository(
         if (latestRequestToken.get() == requestToken) {
             _extractionState.value = nextState
         }
-        return nextState
+        return StreamLoadOutcome(state = nextState, fromCache = false)
     }
 
-    suspend fun extractStreams(videoIdOrUrl: String): Result<ExtractedStreamData> =
-        withContext(ioDispatcher) {
-            val parsedId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
-            val watchUrl = buildWatchUrl(videoIdOrUrl, parsedId)
+    suspend fun extractStreams(
+        videoIdOrUrl: String,
+        forceRefresh: Boolean = false
+    ): Result<ExtractedStreamData> = withContext(ioDispatcher) {
+        val parsedId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
+        val watchUrl = buildWatchUrl(videoIdOrUrl, parsedId)
 
+        if (!forceRefresh) {
+            getCachedStream(parsedId)?.let { return@withContext Result.success(it) }
+        } else {
+            invalidate(parsedId)
+        }
+
+        val deferred = obtainOrStartExtraction(
+            videoId = parsedId,
+            watchUrl = watchUrl,
+            forceRefresh = forceRefresh
+        )
+        deferred.await()
+    }
+
+    /**
+     * Warms the RAM LRU cache in the background for [videoIdOrUrl] if not already cached
+     * or currently being extracted. Failures are ignored silently.
+     */
+    fun prefetch(videoIdOrUrl: String) {
+        val parsedId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
+        if (parsedId.isBlank()) return
+        if (getCachedStream(parsedId) != null) return
+        val watchUrl = buildWatchUrl(videoIdOrUrl, parsedId)
+        repoScope.launch {
+            try {
+                obtainOrStartExtraction(
+                    videoId = parsedId,
+                    watchUrl = watchUrl,
+                    forceRefresh = false
+                ).await()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // Best-effort prefetch
+            }
+        }
+    }
+
+    fun invalidate(videoId: String) {
+        val cleaned = extractVideoId(videoId) ?: videoId.trim()
+        if (cleaned.isBlank()) return
+        synchronized(cacheLock) {
+            streamCache.remove(cleaned)
+        }
+    }
+
+    private fun getCachedStream(videoId: String): ExtractedStreamData? {
+        if (videoId.isBlank()) return null
+        val nowMs = nowMsProvider()
+        synchronized(cacheLock) {
+            val entry = streamCache[videoId] ?: return null
+            if (nowMs - entry.cachedAtMs > CACHE_TTL_MS) {
+                streamCache.remove(videoId)
+                return null
+            }
+            return entry.data
+        }
+    }
+
+    private fun putCachedStream(videoId: String, data: ExtractedStreamData) {
+        val nowMs = nowMsProvider()
+        synchronized(cacheLock) {
+            val entry = CachedStreamEntry(data = data, cachedAtMs = nowMs)
+            if (videoId.isNotBlank()) {
+                streamCache[videoId] = entry
+            }
+            if (data.videoId.isNotBlank() && data.videoId != videoId) {
+                streamCache[data.videoId] = entry
+            }
+        }
+    }
+
+    private fun obtainOrStartExtraction(
+        videoId: String,
+        watchUrl: String,
+        forceRefresh: Boolean
+    ): Deferred<Result<ExtractedStreamData>> {
+        if (!forceRefresh) {
+            inFlightExtractions[videoId]?.takeIf { it.isActive }?.let { return it }
+        }
+        val created = repoScope.async {
             try {
                 val streamInfo = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
                 val data = buildExtractedStreamData(
-                    fallbackVideoId = parsedId,
+                    fallbackVideoId = videoId,
                     watchUrl = watchUrl,
                     info = streamInfo
                 )
@@ -175,6 +324,7 @@ class StreamRepository(
                         IllegalStateException("Không tìm thấy luồng phát khả dụng cho video này.")
                     )
                 } else {
+                    putCachedStream(videoId, data)
                     Result.success(data)
                 }
             } catch (cancelled: CancellationException) {
@@ -183,6 +333,21 @@ class StreamRepository(
                 Result.failure(t)
             }
         }
+        val previous = if (forceRefresh) {
+            inFlightExtractions.put(videoId, created)
+            null
+        } else {
+            inFlightExtractions.putIfAbsent(videoId, created)
+        }
+        if (previous != null && previous.isActive) {
+            created.cancel()
+            return previous
+        }
+        created.invokeOnCompletion {
+            inFlightExtractions.remove(videoId, created)
+        }
+        return created
+    }
 
     fun reset() {
         latestRequestToken.incrementAndGet()
@@ -237,6 +402,10 @@ class StreamRepository(
 
         val hlsUrl = info.hlsUrl.takeIf { !it.isNullOrBlank() }
         val resolvedVideoId = info.id.takeIf { !it.isNullOrBlank() } ?: fallbackVideoId
+        Log.d(
+            PERF_TAG,
+            "Selected stream videoId=$resolvedVideoId opt=${defaultOption?.id ?: "HLS"} codec=${defaultOption?.codec ?: "hls"} mime=${defaultOption?.videoMimeType ?: "m3u8"} videoOnly=${defaultOption?.isVideoOnly ?: false}"
+        )
         val videoThumbnailUrl = pickBestImageUrl(info.thumbnails)
             ?: if (resolvedVideoId.isNotBlank()) {
                 "https://i.ytimg.com/vi/$resolvedVideoId/hqdefault.jpg"
@@ -285,6 +454,7 @@ class StreamRepository(
 
                 val chosenVideo = candidates.maxWithOrNull(
                     compareBy<VideoStream> { codecPreferenceScore(it, height) }
+                        .thenBy { hasUpfrontIndex(it) }
                         .thenBy { it.bitrate }
                 ) ?: return@mapNotNull null
 
@@ -329,6 +499,7 @@ class StreamRepository(
                 val (height, fps) = key
                 val chosen = candidates.maxWithOrNull(
                     compareBy<VideoStream> { codecPreferenceScore(it, height) }
+                        .thenBy { hasUpfrontIndex(it) }
                         .thenBy { it.bitrate }
                 ) ?: return@mapNotNull null
 
@@ -435,6 +606,13 @@ class StreamRepository(
                 else -> 1
             }
         }
+    }
+
+    private fun hasUpfrontIndex(stream: VideoStream): Int {
+        // Fragmented DASH/WebM streams expose small header/sidx/cues ranges near byte 0
+        // so ExoPlayer never has to scan the end of a multi-hour file before frame 1.
+        val hasValidRange = stream.indexEnd > 0 && stream.indexStart in 0..UPFRONT_INDEX_MAX_OFFSET
+        return if (hasValidRange) 1 else 0
     }
 
     private fun detectHardwareAv1Support(): Boolean {
@@ -662,6 +840,10 @@ class StreamRepository(
     }
 
     companion object {
+        private const val PERF_TAG = "PureTubePerf"
+        private const val MAX_CACHE_ENTRIES = 15
+        private const val CACHE_TTL_MS = 20L * 60L * 1_000L
+        private const val UPFRONT_INDEX_MAX_OFFSET = 65_536
         private const val MAX_RELATED_VIDEOS = 25
         private const val MAX_SEARCH_SUGGESTIONS = 8
         private const val MAX_PLAYLIST_ITEMS = 120

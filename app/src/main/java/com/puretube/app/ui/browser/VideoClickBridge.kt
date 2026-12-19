@@ -4,15 +4,16 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.webkit.JavascriptInterface
+import com.puretube.app.data.extractor.InitialVideoPreview
 import com.puretube.app.data.extractor.StreamRepository
 import org.json.JSONObject
 
 /**
- * `@JavascriptInterface` bridge receiving SPA video clicks and dynamic bottom-bar height
- * measurements from `m.youtube.com`, forwarding updates safely onto the Main Thread.
+ * `@JavascriptInterface` bridge receiving SPA video clicks (with instant DOM preview metadata)
+ * and dynamic bottom-bar height measurements from `m.youtube.com`.
  */
 class VideoClickBridge(
-    private val onVideoSelected: (videoId: String, watchUrl: String) -> Unit,
+    private val onVideoSelected: (InitialVideoPreview) -> Unit,
     private val onPlaylistSelected: (playlistId: String, playlistUrl: String) -> Unit = { _, _ -> },
     private val onBottomBarHeightChanged: (heightCssPx: Int) -> Unit = {},
     private val onWebScrollChanged: (atTop: Boolean, isScrolledDown: Boolean) -> Unit = { _, _ -> },
@@ -36,6 +37,21 @@ class VideoClickBridge(
      */
     @JavascriptInterface
     fun onVideoSelected(rawUrlOrId: String?) {
+        onVideoSelectedWithMeta(rawUrlOrId, null, null, null)
+    }
+
+    /**
+     * Called from WebView's JavaBridge background thread immediately when a video card is tapped
+     * in the capture phase, delivering preview metadata so the player can render the thumbnail
+     * and title on frame 0 without waiting for `StreamInfo.getInfo(...)`.
+     */
+    @JavascriptInterface
+    fun onVideoSelectedWithMeta(
+        rawUrlOrId: String?,
+        title: String?,
+        channelName: String?,
+        thumbnailUrl: String?
+    ) {
         if (bypassAll || rawUrlOrId.isNullOrBlank()) return
         val videoId = StreamRepository.extractVideoId(rawUrlOrId) ?: return
 
@@ -56,9 +72,20 @@ class VideoClickBridge(
         } else {
             "https://m.youtube.com/watch?v=$videoId"
         }
+        val cleanThumb = thumbnailUrl?.trim()
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        val preview = InitialVideoPreview(
+            videoId = videoId,
+            watchUrl = resolvedUrl,
+            title = title?.trim().orEmpty(),
+            uploaderName = channelName?.trim().orEmpty(),
+            thumbnailUrl = cleanThumb,
+            clickedAtElapsedMs = now
+        )
         mainHandler.post {
             if (!bypassAll && videoId != bypassVideoId) {
-                onVideoSelected.invoke(videoId, resolvedUrl)
+                onVideoSelected.invoke(preview)
             }
         }
     }
@@ -181,6 +208,57 @@ class VideoClickBridge(
                     function shouldInterceptVideo(videoId) {
                         if (!videoId || window.__puretubeBypassAll) return false;
                         return videoId !== window.__puretubeBypassVideoId;
+                    }
+
+                    function cleanSingleLine(raw) {
+                        if (!raw) return '';
+                        return String(raw).replace(/\s+/g, ' ').trim();
+                    }
+
+                    function extractVideoMeta(anchor, videoId) {
+                        var title = '';
+                        var channelName = '';
+                        var thumbnailUrl = '';
+                        try {
+                            var card = (anchor && anchor.closest)
+                                ? (anchor.closest('ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-media-item, ytm-rich-item-renderer, ytm-playlist-video-renderer, ytm-reel-item-renderer, ytm-video-card-renderer, ytm-grid-video-renderer, ytm-shorts-lockup-view-model') || anchor)
+                                : anchor;
+
+                            if (card && card.querySelector) {
+                                var titleEl = card.querySelector('h3, h4, .media-item-headline, .compact-media-item-headline, .video-card-title, #video-title');
+                                if (titleEl) {
+                                    title = cleanSingleLine(titleEl.textContent || titleEl.getAttribute('title') || titleEl.getAttribute('aria-label'));
+                                }
+                                if (!title && anchor) {
+                                    title = cleanSingleLine(anchor.getAttribute('aria-label') || anchor.getAttribute('title'));
+                                }
+
+                                var bylineEl = card.querySelector('.YtmBadgeAndBylineRendererItemByline, ytm-badge-and-byline-renderer .small-text, .compact-media-item-byline, .subhead .small-text, .media-item-info .small-text');
+                                if (bylineEl) {
+                                    var rawChannel = cleanSingleLine(bylineEl.textContent);
+                                    channelName = rawChannel.split(/\s*[•·]\s*/)[0].trim();
+                                }
+
+                                var imgEl = card.querySelector('img');
+                                if (imgEl) {
+                                    var src = imgEl.currentSrc || imgEl.getAttribute('src') || imgEl.getAttribute('data-thumb') || '';
+                                    if (src && (src.indexOf('http://') === 0 || src.indexOf('https://') === 0)) {
+                                        thumbnailUrl = src;
+                                    }
+                                    if (!title && imgEl.alt) {
+                                        title = cleanSingleLine(imgEl.alt);
+                                    }
+                                }
+                            }
+                        } catch (e) {}
+                        if (!thumbnailUrl && videoId) {
+                            thumbnailUrl = 'https://i.ytimg.com/vi/' + videoId + '/hqdefault.jpg';
+                        }
+                        return {
+                            title: title,
+                            channelName: channelName,
+                            thumbnailUrl: thumbnailUrl
+                        };
                     }
 
                     function extractStandalonePlaylistId(rawUrl) {
@@ -372,8 +450,18 @@ class VideoClickBridge(
                                 event.stopImmediatePropagation();
                             }
                             pauseAllVideos();
-                            if (window.PureTubeBridge && window.PureTubeBridge.onVideoSelected) {
-                                window.PureTubeBridge.onVideoSelected(fullHref);
+                            if (window.PureTubeBridge) {
+                                if (window.PureTubeBridge.onVideoSelectedWithMeta) {
+                                    var meta = extractVideoMeta(anchor, videoId);
+                                    window.PureTubeBridge.onVideoSelectedWithMeta(
+                                        fullHref,
+                                        meta.title,
+                                        meta.channelName,
+                                        meta.thumbnailUrl
+                                    );
+                                } else if (window.PureTubeBridge.onVideoSelected) {
+                                    window.PureTubeBridge.onVideoSelected(fullHref);
+                                }
                             }
                         }, true);
 

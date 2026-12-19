@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -42,6 +43,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.puretube.app.data.adblock.PureTubePreferences
+import com.puretube.app.data.extractor.InitialVideoPreview
 import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.data.playlist.PlaylistVideoItem
 import com.puretube.app.player.PlayerManager
@@ -102,8 +104,8 @@ class MainActivity : ComponentActivity() {
         playerManager.connect()
 
         webViewController = YouTubeWebViewController(
-            onOpenNativePlayer = { videoId, watchUrl ->
-                handleWebViewVideoSelected(videoId, watchUrl)
+            onOpenNativePlayer = { preview ->
+                handleWebViewVideoSelected(preview)
             },
             onOpenPlaylist = { playlistId, playlistUrl ->
                 openRemoteYouTubePlaylist(playlistId, playlistUrl, fallbackVideoId = null)
@@ -184,7 +186,14 @@ class MainActivity : ComponentActivity() {
                             onToggleAutoplay = ::toggleAutoplayPreference,
                             onOpenPlaylists = ::openLocalPlaylistsLibrary,
                             onReturnToNativePlayer = { videoId ->
-                                openNativePlayer(videoId)
+                                openNativePlayer(
+                                    InitialVideoPreview(
+                                        videoId = videoId,
+                                        watchUrl = "https://www.youtube.com/watch?v=$videoId",
+                                        thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                                        clickedAtElapsedMs = SystemClock.elapsedRealtime()
+                                    )
+                                )
                             },
                             modifier = Modifier.fillMaxSize()
                         )
@@ -316,17 +325,17 @@ class MainActivity : ComponentActivity() {
         playerManager.setAutoplayEnabled(enabled)
     }
 
-    private fun handleWebViewVideoSelected(videoId: String, watchUrl: String) {
-        val listId = StreamRepository.extractPlaylistId(watchUrl)
+    private fun handleWebViewVideoSelected(preview: InitialVideoPreview) {
+        val listId = StreamRepository.extractPlaylistId(preview.watchUrl)
         if (!listId.isNullOrBlank() && !StreamRepository.isMixPlaylistId(listId)) {
             openRemoteYouTubePlaylist(
                 playlistId = listId,
                 playlistUrl = "https://www.youtube.com/playlist?list=$listId",
-                fallbackVideoId = videoId
+                fallbackVideoId = preview.videoId
             )
             return
         }
-        openNativePlayer(videoId)
+        openNativePlayer(preview)
     }
 
     private fun openLocalPlaylistsLibrary() {
@@ -366,7 +375,14 @@ class MainActivity : ComponentActivity() {
                     if (!fallbackVideoId.isNullOrBlank()) {
                         remotePlaylistState.value = RemotePlaylistUiState.Idle
                         isPlaylistsVisible.value = false
-                        openNativePlayer(fallbackVideoId)
+                        openNativePlayer(
+                            InitialVideoPreview(
+                                videoId = fallbackVideoId,
+                                watchUrl = "https://www.youtube.com/watch?v=$fallbackVideoId",
+                                thumbnailUrl = "https://i.ytimg.com/vi/$fallbackVideoId/hqdefault.jpg",
+                                clickedAtElapsedMs = SystemClock.elapsedRealtime()
+                            )
+                        )
                     } else {
                         remotePlaylistState.value = RemotePlaylistUiState.Error(
                             playlistId = playlistId,
@@ -407,7 +423,7 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun openNativePlayer(videoIdOrUrl: String) {
+    private fun openNativePlayer(preview: InitialVideoPreview) {
         closePlayerJob?.cancel()
         remotePlaylistJob?.cancel()
         isClosingPlayer.value = false
@@ -417,7 +433,7 @@ class MainActivity : ComponentActivity() {
         webViewController.pauseWebVideos()
         webViewController.syncNativePlayerActive(true)
         playerMode.value = PlayerDisplayMode.EXPANDED
-        playerManager.playVideo(videoIdOrUrl)
+        playerManager.playVideo(preview)
     }
 
     private fun minimizeToMiniPlayer() {

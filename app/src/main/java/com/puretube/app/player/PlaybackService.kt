@@ -36,10 +36,8 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.puretube.app.MainActivity
 import com.puretube.app.R
-import okhttp3.ConnectionPool
-import okhttp3.OkHttpClient
+import com.puretube.app.data.extractor.PureTubeHttpClient
 import java.util.concurrent.CopyOnWriteArraySet
-import java.util.concurrent.TimeUnit
 
 /**
  * Foreground [MediaSessionService] hosting PureTube's [ExoPlayer] instance.
@@ -52,7 +50,6 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var forwardingPlayer: PureTubeForwardingPlayer? = null
-    private var streamingHttpClient: OkHttpClient? = null
 
     @Volatile
     private var isBackgroundAudioMode: Boolean = false
@@ -63,16 +60,9 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
 
-        val okHttpClient = OkHttpClient.Builder()
-            .connectionPool(ConnectionPool(MAX_IDLE_CONNECTIONS, KEEP_ALIVE_MINUTES, TimeUnit.MINUTES))
-            .connectTimeout(HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .readTimeout(HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
-        streamingHttpClient = okHttpClient
-
-        val okHttpDataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
+        // Reuse the process-wide HTTP/2 singleton so extraction and video/audio streaming share
+        // DNS cache, TLS sessions, and pooled connections.
+        val okHttpDataSourceFactory = OkHttpDataSource.Factory(PureTubeHttpClient.instance)
         val chunkedDataSourceFactory = ChunkedHttpDataSource.Factory(okHttpDataSourceFactory)
         val defaultMediaSourceFactory = DefaultMediaSourceFactory(chunkedDataSourceFactory)
         val pureTubeMediaSourceFactory = PureTubeMediaSourceFactory(
@@ -137,6 +127,15 @@ class PlaybackService : MediaSessionService() {
             .setCallback(PureTubeSessionCallback())
             .build()
 
+        player.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                val args = Bundle().apply {
+                    putString(EXTRA_MEDIA_ID, player.currentMediaItem?.mediaId)
+                }
+                mediaSession?.broadcastCustomCommand(COMMAND_ON_FIRST_FRAME, args)
+            }
+        })
+
         val defaultProvider = DefaultMediaNotificationProvider(this).apply {
             setSmallIcon(R.drawable.ic_stat_puretube)
         }
@@ -187,9 +186,6 @@ class PlaybackService : MediaSessionService() {
             release()
         }
         mediaSession = null
-        streamingHttpClient?.dispatcher?.executorService?.shutdown()
-        streamingHttpClient?.connectionPool?.evictAll()
-        streamingHttpClient = null
         super.onDestroy()
     }
 
@@ -486,16 +482,13 @@ class PlaybackService : MediaSessionService() {
     }
 
     companion object {
-        private const val MAX_IDLE_CONNECTIONS = 8
-        private const val KEEP_ALIVE_MINUTES = 5L
-        private const val HTTP_TIMEOUT_SECONDS = 20L
         private const val SEEK_INCREMENT_MS = 10_000L
 
-        // Tuned for fast initial start (~1.5s) and ample ahead buffer for 1080p at 1x-8x speed
+        // Fast-start initial playback (500ms) with generous background buffer for 1080p at 1x-8x speed
         private const val MIN_BUFFER_MS = 20_000
         private const val MAX_BUFFER_MS = 50_000
-        private const val BUFFER_FOR_PLAYBACK_MS = 1_500
-        private const val BUFFER_FOR_REBUFFER_MS = 2_500
+        private const val BUFFER_FOR_PLAYBACK_MS = 500
+        private const val BUFFER_FOR_REBUFFER_MS = 1_500
         private const val TARGET_BUFFER_BYTES = 64 * 1024 * 1024
 
         const val ACTION_SET_BACKGROUND_AUDIO_MODE = "com.puretube.app.action.SET_BACKGROUND_AUDIO_MODE"
@@ -510,8 +503,11 @@ class PlaybackService : MediaSessionService() {
 
         const val ACTION_ON_SKIP_NEXT = "com.puretube.app.event.SKIP_NEXT"
         const val ACTION_ON_SKIP_PREVIOUS = "com.puretube.app.event.SKIP_PREVIOUS"
+        const val ACTION_ON_FIRST_FRAME = "com.puretube.app.event.FIRST_FRAME"
+        const val EXTRA_MEDIA_ID = "puretube_media_id"
         val COMMAND_ON_SKIP_NEXT = SessionCommand(ACTION_ON_SKIP_NEXT, Bundle.EMPTY)
         val COMMAND_ON_SKIP_PREVIOUS = SessionCommand(ACTION_ON_SKIP_PREVIOUS, Bundle.EMPTY)
+        val COMMAND_ON_FIRST_FRAME = SessionCommand(ACTION_ON_FIRST_FRAME, Bundle.EMPTY)
 
         const val EXTRA_VIDEO_URL = "puretube_video_url"
         const val EXTRA_AUDIO_URL = "puretube_audio_url"

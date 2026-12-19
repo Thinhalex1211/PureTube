@@ -1,11 +1,13 @@
 package com.puretube.app.ui.player
 
 import android.annotation.SuppressLint
+import android.os.SystemClock
 import android.view.LayoutInflater
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -148,6 +150,7 @@ import coil.request.ImageRequest
 import coil.size.Precision
 import com.puretube.app.R
 import com.puretube.app.data.extractor.CommentsUiState
+import com.puretube.app.data.extractor.InitialVideoPreview
 import com.puretube.app.data.extractor.RelatedVideoItem
 import com.puretube.app.data.extractor.VideoQualityOption
 import com.puretube.app.data.playlist.PlaylistRepository
@@ -424,7 +427,16 @@ fun NativePlayerScreen(
             showQueueSheet = false
             activeSheetPage = null
             interactionTick++
-            playerManager.playVideo(related.videoId)
+            playerManager.playVideo(
+                InitialVideoPreview(
+                    videoId = related.videoId,
+                    watchUrl = related.watchUrl,
+                    title = related.title,
+                    uploaderName = related.uploaderName,
+                    thumbnailUrl = related.thumbnailUrl,
+                    clickedAtElapsedMs = SystemClock.elapsedRealtime()
+                )
+            )
         },
         modifier = modifier
     )
@@ -897,11 +909,16 @@ fun NativePlayerContent(
             }
         }
 
+        val showThumbnailCover = !isMiniActive &&
+            uiState.errorMessage == null &&
+            autoplayCountdown == null &&
+            (uiState.isLoadingStreams || !uiState.hasRenderedFirstFrame)
+
         val showInteractiveControls = !isInPipMode &&
             !isMiniActive &&
+            !showThumbnailCover &&
             controlsVisible &&
             !isActivelyDraggedDown &&
-            !uiState.isLoadingStreams &&
             uiState.errorMessage == null &&
             autoplayCountdown == null
 
@@ -1109,9 +1126,19 @@ fun NativePlayerContent(
                 }
             }
 
-            if (!isInPipMode && !isMiniActive && uiState.isLoadingStreams) {
-                CompactVideoLoadingOverlay(
+            AnimatedVisibility(
+                visible = showThumbnailCover,
+                enter = EnterTransition.None,
+                exit = fadeOut(
+                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing)
+                ),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                ThumbnailLoadingCover(
+                    thumbnailUrl = uiState.thumbnailUrl,
+                    title = uiState.title,
                     isFullscreen = isLandscape,
+                    isInPipMode = isInPipMode,
                     onBack = if (isLandscape) onToggleOrientation else onMinimizeToMini
                 )
             }
@@ -2035,7 +2062,9 @@ private fun PortraitVideoDetailsSection(
                 } else {
                     stateCache.snapshot
                 }
-                val isInitialMetaSkeleton = state.isLoadingStreams && state.uploaderName.isBlank()
+                val isInitialMetaSkeleton = state.isLoadingStreams &&
+                    (state.title.isBlank() || state.title == "Đang tải video...") &&
+                    state.uploaderName.isBlank()
 
                 Column(modifier = Modifier.fillMaxWidth()) {
                     if (isInitialMetaSkeleton) {
@@ -2505,46 +2534,82 @@ private fun RelatedVideoRow(
 }
 
 @Composable
-private fun CompactVideoLoadingOverlay(
+private fun ThumbnailLoadingCover(
+    thumbnailUrl: String?,
+    title: String,
     isFullscreen: Boolean,
+    isInPipMode: Boolean,
     onBack: () -> Unit
 ) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.72f))
-            .then(if (isFullscreen) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier)
-            .padding(8.dp)
+            .background(PlayerSurfaceBackground)
     ) {
-        IconButton(
-            onClick = onBack,
-            modifier = Modifier
-                .size(48.dp)
-                .align(Alignment.TopStart)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = if (isFullscreen) "Thoát toàn màn hình" else "Thu nhỏ",
-                tint = Color.White,
-                modifier = Modifier.size(28.dp)
+        if (!thumbnailUrl.isNullOrBlank()) {
+            val context = LocalContext.current
+            val imageRequest = remember(thumbnailUrl, context) {
+                ImageRequest.Builder(context)
+                    .data(thumbnailUrl)
+                    .crossfade(false)
+                    .build()
+            }
+            AsyncImage(
+                model = imageRequest,
+                contentDescription = title.ifBlank { null },
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
             )
         }
 
-        Column(
-            modifier = Modifier.align(Alignment.Center),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            CircularProgressIndicator(
-                color = PlayerAccentRed,
-                strokeWidth = 3.dp,
-                modifier = Modifier.size(34.dp)
-            )
-            Text(
-                text = "Đang tách luồng phát...",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color.White
-            )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.28f))
+        )
+
+        if (!isInPipMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (isFullscreen) {
+                            Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .align(Alignment.TopStart)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (isFullscreen) "Thoát toàn màn hình" else "Thu nhỏ",
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .align(Alignment.Center)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.42f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
         }
     }
 }

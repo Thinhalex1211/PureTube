@@ -1,7 +1,9 @@
 package com.puretube.app.data.extractor
 
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.downloader.Downloader
@@ -12,13 +14,40 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
+ * Shared process-wide HTTP/2 [OkHttpClient] singleton used by both NewPipe extraction
+ * and Media3 streaming so DNS, TLS sessions, and pooled connections are reused immediately.
+ */
+object PureTubeHttpClient {
+    private const val MAX_IDLE_CONNECTIONS = 12
+    private const val KEEP_ALIVE_MINUTES = 5L
+    private const val CONNECT_TIMEOUT_SECONDS = 15L
+    private const val READ_TIMEOUT_SECONDS = 20L
+    private const val WRITE_TIMEOUT_SECONDS = 20L
+
+    val instance: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectionPool(
+                ConnectionPool(MAX_IDLE_CONNECTIONS, KEEP_ALIVE_MINUTES, TimeUnit.MINUTES)
+            )
+            .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+}
+
+/**
  * OkHttp3-backed [Downloader] implementation for NewPipeExtractor.
  *
  * Handles headers, request bodies, redirects, HTTP 429 ReCaptcha detection, and timeouts
  * cleanly without introducing third-party logging or tracking libraries.
  */
 class OkHttpDownloader(
-    private val client: OkHttpClient = defaultClient()
+    private val client: OkHttpClient = PureTubeHttpClient.instance
 ) : Downloader() {
 
     @Throws(IOException::class, ReCaptchaException::class)
@@ -72,7 +101,6 @@ class OkHttpDownloader(
 
     companion object {
         private const val HTTP_TOO_MANY_REQUESTS = 429
-        private const val DEFAULT_TIMEOUT_SECONDS = 30L
         private const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
 
@@ -83,13 +111,5 @@ class OkHttpDownloader(
             "PROPPATCH",
             "REPORT"
         )
-
-        private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(DEFAULT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .readTimeout(DEFAULT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .writeTimeout(DEFAULT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
     }
 }

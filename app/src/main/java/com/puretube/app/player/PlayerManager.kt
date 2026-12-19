@@ -3,6 +3,9 @@ package com.puretube.app.player
 import android.content.ComponentName
 import android.content.Context
 import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
+import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.media3.common.C
@@ -11,6 +14,8 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
@@ -20,6 +25,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.puretube.app.data.extractor.CommentsRepository
 import com.puretube.app.data.extractor.CommentsUiState
 import com.puretube.app.data.extractor.ExtractedStreamData
+import com.puretube.app.data.extractor.InitialVideoPreview
 import com.puretube.app.data.extractor.RelatedVideoItem
 import com.puretube.app.data.extractor.StreamExtractionState
 import com.puretube.app.data.extractor.StreamRepository
@@ -62,6 +68,7 @@ data class PlayerUiState(
     val isLoadingStreams: Boolean = false,
     val isBuffering: Boolean = false,
     val isPlaying: Boolean = false,
+    val hasRenderedFirstFrame: Boolean = false,
     val isLiveStream: Boolean = false,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
@@ -168,12 +175,22 @@ class PlayerManager(
     private var loadJob: Job? = null
     private var commentsDelayJob: Job? = null
     private var progressJob: Job? = null
+    private var prefetchJob: Job? = null
+    private var firstFrameFallbackJob: Job? = null
     private var countdownJob: Job? = null
 
     private var currentStreamData: ExtractedStreamData? = null
     private var lastRequestedInput: String = ""
     private var hasAttemptedMuxedFallback: Boolean = false
     private var hasAttemptedHlsFallback: Boolean = false
+    private var hasRetriedExpiredCache: Boolean = false
+    private var activeLoadedFromCache: Boolean = false
+    private var pendingCommentsVideo: Pair<String, String>? = null
+    private var activeClickAtMs: Long = 0L
+    private var activePrepareAtMs: Long = 0L
+    private var loadSequenceToken: Long = 0L
+    private var loggedStateReadyToken: Long = -1L
+    private var loggedFirstFrameToken: Long = -1L
     private var progressUpdatesEnabled: Boolean = false
     private var immediateAdvanceAllowed: Boolean = false
     private var isTransitioningQueueTrack: Boolean = false
@@ -190,6 +207,12 @@ class PlayerManager(
             when (command.customAction) {
                 PlaybackService.ACTION_ON_SKIP_NEXT -> skipToNext(fromAutoEnd = false)
                 PlaybackService.ACTION_ON_SKIP_PREVIOUS -> skipToPrevious()
+                PlaybackService.ACTION_ON_FIRST_FRAME -> {
+                    val mediaId = args.getString(PlaybackService.EXTRA_MEDIA_ID)
+                    if (mediaId.isNullOrBlank() || mediaId == _uiState.value.videoId) {
+                        markFirstFrameRendered(source = "service")
+                    }
+                }
             }
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
         }
@@ -200,6 +223,11 @@ class PlayerManager(
             _uiState.update { it.copy(isPlaying = isPlaying) }
             syncProgressSnapshot()
             syncProgressPolling()
+            schedulePrefetchTimer()
+        }
+
+        override fun onRenderedFirstFrame() {
+            markFirstFrameRendered(source = "controller")
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -215,6 +243,33 @@ class PlayerManager(
                 if (ctrl.playbackParameters.speed != targetSpeed) {
                     ctrl.playbackParameters = PlaybackParameters(targetSpeed, NORMAL_PITCH)
                 }
+                if (loggedStateReadyToken != loadSequenceToken && activePrepareAtMs > 0L) {
+                    loggedStateReadyToken = loadSequenceToken
+                    val readyMs = SystemClock.elapsedRealtime() - activePrepareAtMs
+                    Log.d(
+                        PERF_TAG,
+                        "prepare() -> STATE_READY: ${readyMs}ms | videoId=${_uiState.value.videoId} | cacheHit=$activeLoadedFromCache"
+                    )
+                }
+                if (!_uiState.value.hasRenderedFirstFrame) {
+                    val expectedToken = loadSequenceToken
+                    firstFrameFallbackJob?.cancel()
+                    firstFrameFallbackJob = scope.launch {
+                        delay(FIRST_FRAME_READY_FALLBACK_MS)
+                        if (loadSequenceToken == expectedToken && !_uiState.value.hasRenderedFirstFrame) {
+                            markFirstFrameRendered(source = "ready_fallback")
+                        }
+                    }
+                }
+                // Defer comments strictly until after player reaches STATE_READY so 100% of
+                // bandwidth and CPU focus on delivering the first frame.
+                pendingCommentsVideo?.let { (vId, url) ->
+                    pendingCommentsVideo = null
+                    scheduleCommentsLoad(vId, url)
+                }
+                schedulePrefetchTimer()
+            } else if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
+                prefetchJob?.cancel()
             }
 
             if (playbackState != Player.STATE_ENDED && _autoplayCountdown.value != null) {
@@ -240,10 +295,33 @@ class PlayerManager(
             if (snapped != null && kotlin.math.abs(snapped - playbackParameters.speed) < 0.05f) {
                 _uiState.update { it.copy(playbackSpeed = snapped) }
             }
+            schedulePrefetchTimer()
         }
 
         override fun onPlayerError(error: PlaybackException) {
             val data = currentStreamData
+            val activeId = data?.videoId ?: _uiState.value.videoId
+
+            // If a cached googlevideo URL expired (HTTP 403/410), invalidate and re-extract once
+            if (activeLoadedFromCache &&
+                !hasRetriedExpiredCache &&
+                activeId.isNotBlank() &&
+                isHttpExpiredOrForbidden(error)
+            ) {
+                hasRetriedExpiredCache = true
+                activeLoadedFromCache = false
+                val savedPosition = mediaController?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                val wasPlaying = mediaController?.playWhenReady ?: true
+                Log.w(PERF_TAG, "Cached stream HTTP 403/410 for $activeId; invalidating and refreshing")
+                streamRepository.invalidate(activeId)
+                refreshExpiredCachedStream(
+                    videoIdOrUrl = lastRequestedInput.ifBlank { activeId },
+                    resumePositionMs = savedPosition,
+                    playWhenReady = wasPlaying
+                )
+                return
+            }
+
             val selected = _uiState.value.selectedQuality
             val muxedFallback = data?.muxedFallbackOption
 
@@ -260,7 +338,8 @@ class PlayerManager(
                     option = muxedFallback,
                     useHls = false,
                     startPositionMs = savedPosition,
-                    playWhenReady = wasPlaying
+                    playWhenReady = wasPlaying,
+                    resetFirstFrame = false
                 )
                 return
             }
@@ -268,7 +347,12 @@ class PlayerManager(
             val hlsUrl = data?.hlsUrl
             if (data != null && !hlsUrl.isNullOrBlank() && selected != null && !hasAttemptedHlsFallback) {
                 hasAttemptedHlsFallback = true
-                prepareHlsOnController(data = data, hlsUrl = hlsUrl, playWhenReady = true)
+                prepareHlsOnController(
+                    data = data,
+                    hlsUrl = hlsUrl,
+                    playWhenReady = true,
+                    resetFirstFrame = false
+                )
                 return
             }
 
@@ -385,10 +469,11 @@ class PlayerManager(
         )
         syncQueueCapabilities()
         loadVideoInternal(
-            videoIdOrUrl = startItem.videoId,
+            preview = startItem.toPreview(),
             keepQueue = true,
             isTransitioning = false,
-            pushStandaloneHistory = false
+            pushStandaloneHistory = false,
+            forceRefresh = false
         )
     }
 
@@ -402,10 +487,11 @@ class PlayerManager(
         isTransitioningQueueTrack = _isBackgroundAudioMode.value
         syncQueueCapabilities()
         loadVideoInternal(
-            videoIdOrUrl = target.videoId,
+            preview = target.toPreview(),
             keepQueue = true,
             isTransitioning = _isBackgroundAudioMode.value,
-            pushStandaloneHistory = false
+            pushStandaloneHistory = false,
+            forceRefresh = false
         )
     }
 
@@ -460,10 +546,11 @@ class PlayerManager(
                 isTransitioningQueueTrack = _isBackgroundAudioMode.value
                 syncQueueCapabilities()
                 loadVideoInternal(
-                    videoIdOrUrl = target.videoId,
+                    preview = target.toPreview(),
                     keepQueue = true,
                     isTransitioning = _isBackgroundAudioMode.value,
-                    pushStandaloneHistory = false
+                    pushStandaloneHistory = false,
+                    forceRefresh = false
                 )
             }
             return
@@ -494,10 +581,11 @@ class PlayerManager(
                 isTransitioningQueueTrack = _isBackgroundAudioMode.value
                 syncQueueCapabilities()
                 loadVideoInternal(
-                    videoIdOrUrl = target.videoId,
+                    preview = target.toPreview(),
                     keepQueue = true,
                     isTransitioning = _isBackgroundAudioMode.value,
-                    pushStandaloneHistory = false
+                    pushStandaloneHistory = false,
+                    forceRefresh = false
                 )
             }
             return
@@ -508,10 +596,16 @@ class PlayerManager(
         isTransitioningQueueTrack = _isBackgroundAudioMode.value
         syncQueueCapabilities()
         loadVideoInternal(
-            videoIdOrUrl = previousVideoId,
+            preview = InitialVideoPreview(
+                videoId = previousVideoId,
+                watchUrl = "https://www.youtube.com/watch?v=$previousVideoId",
+                thumbnailUrl = "https://i.ytimg.com/vi/$previousVideoId/hqdefault.jpg",
+                clickedAtElapsedMs = SystemClock.elapsedRealtime()
+            ),
             keepQueue = false,
             isTransitioning = _isBackgroundAudioMode.value,
-            pushStandaloneHistory = false
+            pushStandaloneHistory = false,
+            forceRefresh = false
         )
     }
 
@@ -529,27 +623,99 @@ class PlayerManager(
     }
 
     fun playVideo(videoIdOrUrl: String) {
-        loadVideoInternal(
-            videoIdOrUrl = videoIdOrUrl,
-            keepQueue = false,
-            isTransitioning = false,
-            pushStandaloneHistory = true
+        val trimmed = videoIdOrUrl.trim()
+        if (trimmed.isEmpty()) return
+        val parsedId = StreamRepository.extractVideoId(trimmed) ?: trimmed
+        playVideo(
+            InitialVideoPreview(
+                videoId = parsedId,
+                watchUrl = if (trimmed.startsWith("http")) trimmed else "https://www.youtube.com/watch?v=$parsedId",
+                thumbnailUrl = "https://i.ytimg.com/vi/$parsedId/hqdefault.jpg",
+                clickedAtElapsedMs = SystemClock.elapsedRealtime()
+            )
         )
     }
 
-    private fun loadVideoInternal(
+    fun playVideo(preview: InitialVideoPreview) {
+        loadVideoInternal(
+            preview = preview,
+            keepQueue = false,
+            isTransitioning = false,
+            pushStandaloneHistory = true,
+            forceRefresh = false
+        )
+    }
+
+    private fun refreshExpiredCachedStream(
         videoIdOrUrl: String,
+        resumePositionMs: Long,
+        playWhenReady: Boolean
+    ) {
+        loadJob?.cancel()
+        loadJob = scope.launch {
+            val outcome = streamRepository.loadStreamsWithMeta(videoIdOrUrl, forceRefresh = true)
+            when (val extraction = outcome.state) {
+                is StreamExtractionState.Success -> {
+                    val data = extraction.data
+                    currentStreamData = data
+                    activeLoadedFromCache = false
+                    val controller = awaitController() ?: return@launch
+                    val option = data.defaultOption
+                    if (option != null) {
+                        prepareOptionOnController(
+                            data = data,
+                            option = option,
+                            useHls = false,
+                            startPositionMs = resumePositionMs,
+                            playWhenReady = playWhenReady,
+                            resetFirstFrame = false
+                        )
+                    } else if (!data.hlsUrl.isNullOrBlank()) {
+                        prepareHlsOnController(
+                            data = data,
+                            hlsUrl = data.hlsUrl,
+                            playWhenReady = playWhenReady,
+                            resetFirstFrame = false
+                        )
+                    }
+                }
+                is StreamExtractionState.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isLoadingStreams = false,
+                            isBuffering = false,
+                            isPlaying = false,
+                            errorMessage = extraction.message,
+                            canFallbackToWebView = extraction.watchUrl.isNotBlank()
+                        )
+                    }
+                }
+                StreamExtractionState.Idle,
+                is StreamExtractionState.Loading -> Unit
+            }
+        }
+    }
+
+    private fun loadVideoInternal(
+        preview: InitialVideoPreview,
         keepQueue: Boolean,
         isTransitioning: Boolean,
-        pushStandaloneHistory: Boolean
+        pushStandaloneHistory: Boolean,
+        forceRefresh: Boolean
     ) {
-        val trimmed = videoIdOrUrl.trim()
-        if (trimmed.isEmpty()) return
+        val rawInput = preview.watchUrl.ifBlank { preview.videoId }.trim()
+        if (rawInput.isEmpty()) return
 
         cancelAutoplayCountdown()
+        prefetchJob?.cancel()
+        firstFrameFallbackJob?.cancel()
+        commentsDelayJob?.cancel()
+        pendingCommentsVideo = null
         lastHandledEndedKey = ""
 
-        val parsedId = StreamRepository.extractVideoId(trimmed) ?: trimmed
+        val parsedId = StreamRepository.extractVideoId(preview.videoId)
+            ?: StreamRepository.extractVideoId(rawInput)
+            ?: preview.videoId.trim()
         if (!keepQueue) {
             val prevVideoId = _uiState.value.videoId
             if (pushStandaloneHistory &&
@@ -569,39 +735,58 @@ class PlayerManager(
             }
         }
 
-        lastRequestedInput = trimmed
+        val clickTimestampMs = if (preview.clickedAtElapsedMs > 0L) {
+            preview.clickedAtElapsedMs
+        } else {
+            SystemClock.elapsedRealtime()
+        }
+        activeClickAtMs = clickTimestampMs
+        activePrepareAtMs = 0L
+        loadSequenceToken++
+        val activeToken = loadSequenceToken
+        loggedStateReadyToken = -1L
+        loggedFirstFrameToken = -1L
+
+        lastRequestedInput = rawInput
         hasAttemptedMuxedFallback = false
         hasAttemptedHlsFallback = false
+        hasRetriedExpiredCache = false
+        activeLoadedFromCache = false
         isTransitioningQueueTrack = isTransitioning
         syncQueueCapabilities()
         connect()
 
         loadJob?.cancel()
-        commentsDelayJob?.cancel()
         loadJob = scope.launch {
-            val fallbackWatchUrl = if (trimmed.startsWith("http")) {
-                trimmed
+            val fallbackWatchUrl = if (rawInput.startsWith("http")) {
+                rawInput
             } else {
                 "https://www.youtube.com/watch?v=$parsedId"
             }
+            val initialThumb = preview.thumbnailUrl?.takeIf { it.isNotBlank() }
+                ?: "https://i.ytimg.com/vi/$parsedId/hqdefault.jpg"
+            val initialTitle = preview.title.trim().ifBlank { "Đang tải video..." }
 
+            // Stop previous track cleanly so stale frames never bleed behind the new thumbnail cover
+            mediaController?.pause()
             _progress.value = PlaybackProgress()
             commentsRepository.clear()
             _uiState.update {
                 it.copy(
                     videoId = parsedId,
                     watchUrl = fallbackWatchUrl,
-                    title = "Đang tải video...",
-                    uploaderName = "",
+                    title = initialTitle,
+                    uploaderName = preview.uploaderName.trim(),
                     uploaderAvatarUrl = null,
                     uploaderSubscriberCount = -1L,
-                    thumbnailUrl = "https://i.ytimg.com/vi/$parsedId/hqdefault.jpg",
+                    thumbnailUrl = initialThumb,
                     viewCount = -1L,
                     uploadDateText = "",
                     description = "",
                     isLoadingStreams = true,
                     isBuffering = false,
                     isPlaying = false,
+                    hasRenderedFirstFrame = false,
                     durationMs = 0L,
                     qualityOptions = emptyList(),
                     selectedQuality = null,
@@ -611,11 +796,19 @@ class PlayerManager(
                 )
             }
 
-            when (val extraction = streamRepository.loadStreams(trimmed)) {
+            val outcome = streamRepository.loadStreamsWithMeta(rawInput, forceRefresh = forceRefresh)
+            when (val extraction = outcome.state) {
                 is StreamExtractionState.Success -> {
                     val data = extraction.data
                     currentStreamData = data
+                    activeLoadedFromCache = outcome.fromCache
                     sessionPlayedIds.add(data.videoId)
+
+                    val streamReadyElapsedMs = SystemClock.elapsedRealtime() - activeClickAtMs
+                    Log.d(
+                        PERF_TAG,
+                        "(A) Click -> StreamInfo ready: ${streamReadyElapsedMs}ms | cacheHit=${outcome.fromCache} | videoId=${data.videoId}"
+                    )
 
                     val controller = awaitController()
                     if (controller == null) {
@@ -633,21 +826,23 @@ class PlayerManager(
 
                     val initialOption = data.defaultOption
                     if (initialOption != null) {
+                        pendingCommentsVideo = data.videoId to data.watchUrl
                         prepareOptionOnController(
                             data = data,
                             option = initialOption,
                             useHls = false,
                             startPositionMs = 0L,
-                            playWhenReady = true
+                            playWhenReady = true,
+                            resetFirstFrame = true
                         )
-                        scheduleCommentsLoad(data.videoId, data.watchUrl)
                     } else if (!data.hlsUrl.isNullOrBlank()) {
+                        pendingCommentsVideo = data.videoId to data.watchUrl
                         prepareHlsOnController(
                             data = data,
                             hlsUrl = data.hlsUrl,
-                            playWhenReady = true
+                            playWhenReady = true,
+                            resetFirstFrame = true
                         )
-                        scheduleCommentsLoad(data.videoId, data.watchUrl)
                     } else {
                         isTransitioningQueueTrack = false
                         syncQueueCapabilities()
@@ -659,7 +854,9 @@ class PlayerManager(
                             )
                         }
                     }
-                    syncQueueCapabilities()
+                    if (loadSequenceToken == activeToken) {
+                        syncQueueCapabilities()
+                    }
                 }
 
                 is StreamExtractionState.Error -> {
@@ -669,7 +866,7 @@ class PlayerManager(
                         it.copy(
                             videoId = extraction.videoId,
                             watchUrl = extraction.watchUrl,
-                            title = "Không thể trích xuất video",
+                            title = preview.title.ifBlank { "Không thể trích xuất video" },
                             isLoadingStreams = false,
                             isBuffering = false,
                             errorMessage = extraction.message,
@@ -686,11 +883,20 @@ class PlayerManager(
 
     fun retryCurrentVideo() {
         if (lastRequestedInput.isNotBlank()) {
+            val state = _uiState.value
             loadVideoInternal(
-                videoIdOrUrl = lastRequestedInput,
+                preview = InitialVideoPreview(
+                    videoId = state.videoId.ifBlank { lastRequestedInput },
+                    watchUrl = state.watchUrl.ifBlank { lastRequestedInput },
+                    title = state.title.takeUnless { it == "Đang tải video..." || it == "Không thể trích xuất video" }.orEmpty(),
+                    uploaderName = state.uploaderName,
+                    thumbnailUrl = state.thumbnailUrl,
+                    clickedAtElapsedMs = SystemClock.elapsedRealtime()
+                ),
                 keepQueue = _queueState.value.isActive,
                 isTransitioning = false,
-                pushStandaloneHistory = false
+                pushStandaloneHistory = false,
+                forceRefresh = true
             )
         }
     }
@@ -710,7 +916,8 @@ class PlayerManager(
             option = option,
             useHls = false,
             startPositionMs = savedPositionMs,
-            playWhenReady = wasPlaying
+            playWhenReady = wasPlaying,
+            resetFirstFrame = false
         )
     }
 
@@ -753,6 +960,7 @@ class PlayerManager(
         _progress.update {
             it.copy(positionMs = clamped, durationMs = duration)
         }
+        schedulePrefetchTimer()
     }
 
     fun seekBack10s() {
@@ -825,9 +1033,16 @@ class PlayerManager(
         loadJob?.cancel()
         commentsDelayJob?.cancel()
         progressJob?.cancel()
+        prefetchJob?.cancel()
+        firstFrameFallbackJob?.cancel()
+        pendingCommentsVideo = null
         progressUpdatesEnabled = false
         isTransitioningQueueTrack = false
         lastHandledEndedKey = ""
+        activeClickAtMs = 0L
+        activePrepareAtMs = 0L
+        activeLoadedFromCache = false
+        hasRetriedExpiredCache = false
         standaloneBackStack.clear()
         sessionPlayedIds.clear()
         currentStreamData = null
@@ -870,6 +1085,9 @@ class PlayerManager(
         loadJob?.cancel()
         commentsDelayJob?.cancel()
         progressJob?.cancel()
+        prefetchJob?.cancel()
+        firstFrameFallbackJob?.cancel()
+        pendingCommentsVideo = null
         mediaController?.removeListener(playerListener)
         mediaController = null
         _player.value = null
@@ -883,7 +1101,8 @@ class PlayerManager(
         option: VideoQualityOption,
         useHls: Boolean,
         startPositionMs: Long,
-        playWhenReady: Boolean
+        playWhenReady: Boolean,
+        resetFirstFrame: Boolean
     ) {
         val controller = mediaController ?: return
         val savedSpeed = _uiState.value.playbackSpeed
@@ -931,6 +1150,7 @@ class PlayerManager(
                 description = data.description,
                 isLoadingStreams = false,
                 isBuffering = true,
+                hasRenderedFirstFrame = if (resetFirstFrame) false else it.hasRenderedFirstFrame,
                 isLiveStream = data.isLiveStream,
                 durationMs = resolvedDurationMs,
                 qualityOptions = data.qualityOptions,
@@ -941,6 +1161,9 @@ class PlayerManager(
             )
         }
 
+        activePrepareAtMs = SystemClock.elapsedRealtime()
+        loggedStateReadyToken = -1L
+        loggedFirstFrameToken = -1L
         controller.setMediaItem(mediaItem, startPositionMs)
         controller.playbackParameters = PlaybackParameters(savedSpeed, NORMAL_PITCH)
         controller.playWhenReady = playWhenReady
@@ -951,7 +1174,8 @@ class PlayerManager(
     private fun prepareHlsOnController(
         data: ExtractedStreamData,
         hlsUrl: String,
-        playWhenReady: Boolean
+        playWhenReady: Boolean,
+        resetFirstFrame: Boolean
     ) {
         val controller = mediaController ?: return
         val savedSpeed = _uiState.value.playbackSpeed
@@ -985,6 +1209,7 @@ class PlayerManager(
                 description = data.description,
                 isLoadingStreams = false,
                 isBuffering = true,
+                hasRenderedFirstFrame = if (resetFirstFrame) false else it.hasRenderedFirstFrame,
                 isLiveStream = data.isLiveStream,
                 qualityOptions = emptyList(),
                 selectedQuality = null,
@@ -994,6 +1219,9 @@ class PlayerManager(
             )
         }
 
+        activePrepareAtMs = SystemClock.elapsedRealtime()
+        loggedStateReadyToken = -1L
+        loggedFirstFrameToken = -1L
         controller.setMediaItem(mediaItem, 0L)
         controller.playbackParameters = PlaybackParameters(savedSpeed, NORMAL_PITCH)
         controller.playWhenReady = playWhenReady
@@ -1090,12 +1318,74 @@ class PlayerManager(
         }
     }
 
+    private fun markFirstFrameRendered(source: String) {
+        firstFrameFallbackJob?.cancel()
+        firstFrameFallbackJob = null
+        if (!_uiState.value.hasRenderedFirstFrame) {
+            _uiState.update { it.copy(hasRenderedFirstFrame = true) }
+        }
+        if (loggedFirstFrameToken != loadSequenceToken && activePrepareAtMs > 0L) {
+            loggedFirstFrameToken = loadSequenceToken
+            val now = SystemClock.elapsedRealtime()
+            val prepareToFrameMs = now - activePrepareAtMs
+            val clickToFrameMs = if (activeClickAtMs > 0L) now - activeClickAtMs else -1L
+            val selected = _uiState.value.selectedQuality
+            Log.d(
+                PERF_TAG,
+                "(B) prepare() -> FirstFrame rendered: ${prepareToFrameMs}ms (via=$source) | total Click -> FirstFrame: ${clickToFrameMs}ms | videoId=${_uiState.value.videoId} | quality=${selected?.label ?: "HLS"} | codec=${selected?.codec ?: "hls"} | videoOnly=${selected?.isVideoOnly ?: false}"
+            )
+        }
+    }
+
     private fun scheduleCommentsLoad(videoId: String, watchUrl: String) {
         commentsDelayJob?.cancel()
         commentsDelayJob = scope.launch {
-            delay(COMMENTS_LOAD_DELAY_MS)
+            delay(COMMENTS_AFTER_READY_DELAY_MS)
             commentsRepository.loadComments(videoId, watchUrl)
         }
+    }
+
+    /**
+     * Schedules a single zero-polling timer to prefetch the next queue/autoplay track
+     * ~25 seconds before the current video finishes (scaled by playback speed).
+     */
+    private fun schedulePrefetchTimer() {
+        prefetchJob?.cancel()
+        val controller = mediaController ?: return
+        if (!controller.isPlaying || _uiState.value.isLiveStream) return
+        val nextCandidate = resolveNextAutoplayCandidate() ?: return
+        val durationMs = resolveDurationMs(controller, currentStreamData)
+        if (durationMs <= 0L) return
+
+        val remainingContentMs = (durationMs - controller.currentPosition.coerceAtLeast(0L))
+            .coerceAtLeast(0L)
+        val delayContentMs = (remainingContentMs - PREFETCH_LEAD_MS).coerceAtLeast(0L)
+        val speed = controller.playbackParameters.speed.coerceAtLeast(0.25f)
+        val wallDelayMs = (delayContentMs / speed).toLong()
+
+        prefetchJob = scope.launch {
+            if (wallDelayMs > 0L) {
+                delay(wallDelayMs)
+            }
+            Log.d(PERF_TAG, "Prefetching next videoId=${nextCandidate.videoId}")
+            streamRepository.prefetch(nextCandidate.videoId)
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun isHttpExpiredOrForbidden(error: PlaybackException): Boolean {
+        var cursor: Throwable? = error.cause
+        var depth = 0
+        while (cursor != null && depth < 6) {
+            if (cursor is HttpDataSource.InvalidResponseCodeException &&
+                (cursor.responseCode == 403 || cursor.responseCode == 410)
+            ) {
+                return true
+            }
+            cursor = cursor.cause
+            depth++
+        }
+        return false
     }
 
     private fun handlePlaybackEnded(controller: MediaController) {
@@ -1173,10 +1463,11 @@ class PlayerManager(
                 isTransitioningQueueTrack = _isBackgroundAudioMode.value
                 syncQueueCapabilities()
                 loadVideoInternal(
-                    videoIdOrUrl = resolved.videoId,
+                    preview = resolved.toPreview(),
                     keepQueue = true,
                     isTransitioning = _isBackgroundAudioMode.value,
-                    pushStandaloneHistory = false
+                    pushStandaloneHistory = false,
+                    forceRefresh = false
                 )
             }
             return
@@ -1185,10 +1476,11 @@ class PlayerManager(
         isTransitioningQueueTrack = _isBackgroundAudioMode.value
         syncQueueCapabilities()
         loadVideoInternal(
-            videoIdOrUrl = target.videoId,
+            preview = target.toPreview(),
             keepQueue = false,
             isTransitioning = _isBackgroundAudioMode.value,
-            pushStandaloneHistory = true
+            pushStandaloneHistory = true,
+            forceRefresh = false
         )
     }
 
@@ -1216,6 +1508,16 @@ class PlayerManager(
         controller.sendCustomCommand(PlaybackService.COMMAND_SYNC_QUEUE_STATE, args)
     }
 
+    private fun PlaylistVideoItem.toPreview(): InitialVideoPreview = InitialVideoPreview(
+        videoId = videoId,
+        watchUrl = "https://www.youtube.com/watch?v=$videoId",
+        title = title,
+        uploaderName = channelName,
+        thumbnailUrl = thumbnailUrl?.takeIf { it.isNotBlank() }
+            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+        clickedAtElapsedMs = SystemClock.elapsedRealtime()
+    )
+
     private fun RelatedVideoItem.toPlaylistVideoItem(): PlaylistVideoItem = PlaylistVideoItem(
         videoId = videoId,
         title = title,
@@ -1240,11 +1542,14 @@ class PlayerManager(
         val SUPPORTED_SPEEDS: List<Float> = listOf(
             1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f
         )
+        private const val PERF_TAG = "PureTubePerf"
         private const val NORMAL_PITCH = 1.0f
         private const val SEEK_STEP_MS = 10_000L
         private const val AUTOPLAY_COUNTDOWN_SECONDS = 5
         private const val MAX_STANDALONE_HISTORY = 20
-        private const val COMMENTS_LOAD_DELAY_MS = 350L
+        private const val COMMENTS_AFTER_READY_DELAY_MS = 600L
+        private const val FIRST_FRAME_READY_FALLBACK_MS = 350L
+        private const val PREFETCH_LEAD_MS = 25_000L
         private const val PROGRESS_POLL_INTERVAL_MS = 250L
     }
 }

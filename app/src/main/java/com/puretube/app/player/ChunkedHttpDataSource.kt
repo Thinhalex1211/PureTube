@@ -2,6 +2,7 @@ package com.puretube.app.player
 
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
@@ -10,9 +11,11 @@ import androidx.media3.datasource.TransferListener
 import java.io.IOException
 
 /**
- * Wraps an upstream [HttpDataSource] to split long progressive `googlevideo.com` requests
- * into `~9.5 MB` HTTP range chunks (`9_500_000L` bytes), bypassing server-side bandwidth
- * throttling while preserving instant seeking and seamless contiguous reads.
+ * Wraps an upstream [HttpDataSource] to split `googlevideo.com` progressive reads into
+ * adaptive `&range=start-end` query requests:
+ * - Respects small `dataSpec.length` probes (`moov`/`sidx`/`cues`) verbatim (never widens them).
+ * - Uses a fast first chunk (`512 KB`) immediately on open/seek for instant first-frame delivery.
+ * - Ramps subsequent contiguous chunks up (`4 MB` -> `9.5 MB`) to avoid server throttling.
  */
 @OptIn(UnstableApi::class)
 class ChunkedHttpDataSource(
@@ -26,6 +29,8 @@ class ChunkedHttpDataSource(
     private var remainingTotalBytes: Long = C.LENGTH_UNSET.toLong()
     private var currentChunkRequestedLen: Long = 0L
     private var currentChunkBytesRead: Long = 0L
+    private var chunkIndex: Int = 0
+    private var knownTotalResourceLength: Long = C.LENGTH_UNSET.toLong()
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -37,7 +42,7 @@ class ChunkedHttpDataSource(
             close()
         }
 
-        if (!shouldChunk(dataSpec)) {
+        if (!isGoogleVideoProgressive(dataSpec)) {
             isChunkingActive = false
             baseDataSpec = dataSpec
             val openedLength = upstream.open(dataSpec)
@@ -47,35 +52,63 @@ class ChunkedHttpDataSource(
 
         isChunkingActive = true
         baseDataSpec = dataSpec
+        chunkIndex = 0
         val startPos = dataSpec.position.coerceAtLeast(0L)
         val originalLength = dataSpec.length
-        val firstChunkLen = if (originalLength != C.LENGTH_UNSET.toLong()) {
-            minOf(originalLength, CHUNK_SIZE_BYTES)
-        } else {
-            CHUNK_SIZE_BYTES
+        knownTotalResourceLength = parseClenQueryParam(dataSpec.uri)
+
+        if (knownTotalResourceLength > 0L && startPos >= knownTotalResourceLength) {
+            remainingTotalBytes = 0L
+            currentChunkRequestedLen = 0L
+            currentChunkBytesRead = 0L
+            nextChunkPosition = startPos
+            return 0L
         }
 
-        val chunkSpec = dataSpec.buildUpon()
-            .setPosition(startPos)
-            .setLength(firstChunkLen)
-            .build()
+        val effectiveRemaining = computeRemainingLength(
+            startPos = startPos,
+            requestedLength = originalLength,
+            totalLength = knownTotalResourceLength
+        )
 
+        val desiredChunkSize = chunkSizeForIndex(chunkIndex)
+        val firstChunkLen = if (effectiveRemaining != C.LENGTH_UNSET.toLong()) {
+            minOf(effectiveRemaining, desiredChunkSize)
+        } else {
+            desiredChunkSize
+        }
+
+        if (firstChunkLen <= 0L) {
+            remainingTotalBytes = 0L
+            currentChunkRequestedLen = 0L
+            currentChunkBytesRead = 0L
+            nextChunkPosition = startPos
+            return 0L
+        }
+
+        val chunkSpec = buildRangedDataSpec(dataSpec, startPos, firstChunkLen)
         val upstreamLen = upstream.open(chunkSpec)
         isOpen = true
         currentChunkRequestedLen = firstChunkLen
         currentChunkBytesRead = 0L
         nextChunkPosition = startPos
 
-        val totalResourceLength = parseContentRangeTotal(upstream.responseHeaders)
+        if (knownTotalResourceLength <= 0L) {
+            val contentRangeTotal = parseContentRangeTotal(upstream.responseHeaders)
+            if (contentRangeTotal > 0L) {
+                knownTotalResourceLength = contentRangeTotal
+            }
+        }
+
         remainingTotalBytes = when {
             originalLength != C.LENGTH_UNSET.toLong() -> {
-                if (totalResourceLength > 0L) {
-                    minOf(originalLength, (totalResourceLength - startPos).coerceAtLeast(0L))
+                if (knownTotalResourceLength > 0L) {
+                    minOf(originalLength, (knownTotalResourceLength - startPos).coerceAtLeast(0L))
                 } else {
                     originalLength
                 }
             }
-            totalResourceLength > 0L -> (totalResourceLength - startPos).coerceAtLeast(0L)
+            knownTotalResourceLength > 0L -> (knownTotalResourceLength - startPos).coerceAtLeast(0L)
             upstreamLen != C.LENGTH_UNSET.toLong() && upstreamLen < firstChunkLen -> upstreamLen
             else -> C.LENGTH_UNSET.toLong()
         }
@@ -88,7 +121,7 @@ class ChunkedHttpDataSource(
         if (!isChunkingActive) {
             return upstream.read(buffer, offset, length)
         }
-        if (remainingTotalBytes == 0L) {
+        if (remainingTotalBytes == 0L || !isOpen) {
             return C.RESULT_END_OF_INPUT
         }
 
@@ -128,10 +161,27 @@ class ChunkedHttpDataSource(
 
     private fun openNextChunk(): Boolean {
         val template = baseDataSpec ?: return false
-        val nextLen = if (remainingTotalBytes != C.LENGTH_UNSET.toLong()) {
-            minOf(remainingTotalBytes, CHUNK_SIZE_BYTES)
+        chunkIndex++
+        val targetChunkSize = chunkSizeForIndex(chunkIndex)
+
+        val remainingByTotal = if (knownTotalResourceLength > 0L) {
+            (knownTotalResourceLength - nextChunkPosition).coerceAtLeast(0L)
         } else {
-            CHUNK_SIZE_BYTES
+            C.LENGTH_UNSET.toLong()
+        }
+
+        val effectiveRemaining = when {
+            remainingTotalBytes != C.LENGTH_UNSET.toLong() && remainingByTotal != C.LENGTH_UNSET.toLong() ->
+                minOf(remainingTotalBytes, remainingByTotal)
+            remainingTotalBytes != C.LENGTH_UNSET.toLong() -> remainingTotalBytes
+            remainingByTotal != C.LENGTH_UNSET.toLong() -> remainingByTotal
+            else -> C.LENGTH_UNSET.toLong()
+        }
+
+        val nextLen = if (effectiveRemaining != C.LENGTH_UNSET.toLong()) {
+            minOf(effectiveRemaining, targetChunkSize)
+        } else {
+            targetChunkSize
         }
         if (nextLen <= 0L) {
             remainingTotalBytes = 0L
@@ -139,10 +189,7 @@ class ChunkedHttpDataSource(
         }
 
         closeUpstreamSafely()
-        val nextSpec = template.buildUpon()
-            .setPosition(nextChunkPosition)
-            .setLength(nextLen)
-            .build()
+        val nextSpec = buildRangedDataSpec(template, nextChunkPosition, nextLen)
 
         return try {
             val upstreamLen = upstream.open(nextSpec)
@@ -165,6 +212,32 @@ class ChunkedHttpDataSource(
         }
     }
 
+    private fun buildRangedDataSpec(
+        template: DataSpec,
+        startPos: Long,
+        chunkLen: Long
+    ): DataSpec {
+        val endInclusive = startPos + chunkLen - 1L
+        val rangedUri = withRangeQueryParam(template.uri, startPos, endInclusive)
+        val filteredHeaders = if (template.httpRequestHeaders.keys.any {
+                it.equals("Range", ignoreCase = true)
+            }
+        ) {
+            template.httpRequestHeaders.filterKeys { !it.equals("Range", ignoreCase = true) }
+        } else {
+            template.httpRequestHeaders
+        }
+
+        // Setting position=0 and length=UNSET prevents OkHttpDataSource from sending a duplicate
+        // HTTP Range header alongside YouTube's faster `&range=start-end` query parameter.
+        return template.buildUpon()
+            .setUri(rangedUri)
+            .setPosition(0L)
+            .setLength(C.LENGTH_UNSET.toLong())
+            .setHttpRequestHeaders(filteredHeaders)
+            .build()
+    }
+
     private fun closeUpstreamSafely() {
         if (isOpen) {
             isOpen = false
@@ -176,7 +249,7 @@ class ChunkedHttpDataSource(
         }
     }
 
-    override fun getUri(): Uri? = upstream.uri
+    override fun getUri(): Uri? = upstream.uri ?: baseDataSpec?.uri
 
     override fun getResponseCode(): Int = upstream.responseCode
 
@@ -199,9 +272,11 @@ class ChunkedHttpDataSource(
         baseDataSpec = null
         isChunkingActive = false
         remainingTotalBytes = C.LENGTH_UNSET.toLong()
+        knownTotalResourceLength = C.LENGTH_UNSET.toLong()
         currentChunkRequestedLen = 0L
         currentChunkBytesRead = 0L
         nextChunkPosition = 0L
+        chunkIndex = 0
         if (isOpen) {
             isOpen = false
             upstream.close()
@@ -224,20 +299,75 @@ class ChunkedHttpDataSource(
     }
 
     companion object {
+        const val FIRST_CHUNK_BYTES = 512L * 1024L
+        const val SECOND_CHUNK_BYTES = 4L * 1024L * 1024L
         const val CHUNK_SIZE_BYTES = 9_500_000L
         private const val HTTP_RANGE_NOT_SATISFIABLE = 416
 
-        private fun shouldChunk(dataSpec: DataSpec): Boolean {
+        private fun chunkSizeForIndex(index: Int): Long = when (index) {
+            0 -> FIRST_CHUNK_BYTES
+            1 -> SECOND_CHUNK_BYTES
+            else -> CHUNK_SIZE_BYTES
+        }
+
+        private fun isGoogleVideoProgressive(dataSpec: DataSpec): Boolean {
             if (dataSpec.httpMethod != DataSpec.HTTP_METHOD_GET) return false
             val uri = dataSpec.uri
             val host = uri.host?.lowercase().orEmpty()
             if (!host.contains("googlevideo.com")) return false
             val uriText = uri.toString().lowercase()
-            if (uriText.contains(".m3u8")) return false
-            if (dataSpec.length != C.LENGTH_UNSET.toLong() && dataSpec.length <= CHUNK_SIZE_BYTES) {
-                return false
-            }
+            if (uriText.contains(".m3u8") || uriText.contains("/hls_")) return false
             return true
+        }
+
+        private fun computeRemainingLength(
+            startPos: Long,
+            requestedLength: Long,
+            totalLength: Long
+        ): Long = when {
+            requestedLength != C.LENGTH_UNSET.toLong() && totalLength > 0L ->
+                minOf(requestedLength, (totalLength - startPos).coerceAtLeast(0L))
+            requestedLength != C.LENGTH_UNSET.toLong() -> requestedLength
+            totalLength > 0L -> (totalLength - startPos).coerceAtLeast(0L)
+            else -> C.LENGTH_UNSET.toLong()
+        }
+
+        private fun parseClenQueryParam(uri: Uri): Long {
+            val clen = runCatching { uri.getQueryParameter("clen") }.getOrNull()
+            return clen?.toLongOrNull()?.takeIf { it > 0L } ?: C.LENGTH_UNSET.toLong()
+        }
+
+        /**
+         * Replaces or appends `range=start-end` using raw string manipulation so signed
+         * YouTube query parameters (`sig`, `lsig`, `sparams`, etc.) are never re-encoded.
+         */
+        private fun withRangeQueryParam(
+            uri: Uri,
+            startInclusive: Long,
+            endInclusive: Long
+        ): Uri {
+            val raw = uri.toString()
+            val fragmentIdx = raw.indexOf('#')
+            val withoutFragment = if (fragmentIdx >= 0) raw.substring(0, fragmentIdx) else raw
+            val fragment = if (fragmentIdx >= 0) raw.substring(fragmentIdx) else ""
+
+            val queryIdx = withoutFragment.indexOf('?')
+            val rangePair = "range=$startInclusive-$endInclusive"
+            if (queryIdx < 0) {
+                return "$withoutFragment?$rangePair$fragment".toUri()
+            }
+
+            val basePart = withoutFragment.substring(0, queryIdx)
+            val queryPart = withoutFragment.substring(queryIdx + 1)
+            val preservedParams = queryPart
+                .split('&')
+                .filter { it.isNotEmpty() && !it.startsWith("range=") }
+            val nextQuery = if (preservedParams.isEmpty()) {
+                rangePair
+            } else {
+                preservedParams.joinToString("&") + "&$rangePair"
+            }
+            return "$basePart?$nextQuery$fragment".toUri()
         }
 
         private fun parseContentRangeTotal(headers: Map<String, List<String>>): Long {
