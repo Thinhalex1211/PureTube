@@ -79,7 +79,8 @@ data class PlayerUiState(
     val errorMessage: String? = null,
     val canFallbackToWebView: Boolean = false,
     val isLoginRequiredError: Boolean = false,
-    val showGoogleSignInHint: Boolean = false
+    val showGoogleSignInHint: Boolean = false,
+    val diagnosticDetail: String? = null
 )
 
 enum class RepeatMode {
@@ -139,7 +140,9 @@ class PlayerManager(
     context: Context,
     private val streamRepository: StreamRepository,
     private val commentsRepository: CommentsRepository,
-    initialAutoplayEnabled: Boolean = true
+    initialAutoplayEnabled: Boolean = true,
+    private val autoWebViewOnIpBlockProvider: () -> Boolean = { true },
+    private val onAutoWebViewFallback: ((videoId: String, watchUrl: String, diagnostic: String) -> Unit)? = null
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -692,7 +695,8 @@ class PlayerManager(
                             errorMessage = extraction.message,
                             canFallbackToWebView = extraction.watchUrl.isNotBlank(),
                             isLoginRequiredError = extraction.isLoginRequired,
-                            showGoogleSignInHint = showSignIn
+                            showGoogleSignInHint = showSignIn,
+                            diagnosticDetail = extraction.diagnosticDetail
                         )
                     }
                 }
@@ -800,7 +804,8 @@ class PlayerManager(
                     errorMessage = null,
                     canFallbackToWebView = true,
                     isLoginRequiredError = false,
-                    showGoogleSignInHint = false
+                    showGoogleSignInHint = false,
+                    diagnosticDetail = null
                 )
             }
 
@@ -870,6 +875,20 @@ class PlayerManager(
                 is StreamExtractionState.Error -> {
                     isTransitioningQueueTrack = false
                     syncQueueCapabilities()
+                    val blocked = extraction.isLoginRequired || extraction.isCaptchaOrBlocked
+                    val autoCallback = onAutoWebViewFallback
+                    if (blocked && autoWebViewOnIpBlockProvider() && autoCallback != null && loadSequenceToken == activeToken) {
+                        Log.w(
+                            PERF_TAG,
+                            "Auto-switching to ad-free WebView for ${extraction.videoId} (${extraction.diagnosticDetail.orEmpty()})"
+                        )
+                        autoCallback(
+                            extraction.videoId,
+                            extraction.watchUrl,
+                            extraction.diagnosticDetail.orEmpty()
+                        )
+                        return@launch
+                    }
                     val showSignIn = extraction.isLoginRequired && !YouTubeAuthHelper.isGoogleLoggedIn()
                     _uiState.update {
                         it.copy(
@@ -881,7 +900,8 @@ class PlayerManager(
                             errorMessage = extraction.message,
                             canFallbackToWebView = extraction.watchUrl.isNotBlank(),
                             isLoginRequiredError = extraction.isLoginRequired,
-                            showGoogleSignInHint = showSignIn
+                            showGoogleSignInHint = showSignIn,
+                            diagnosticDetail = extraction.diagnosticDetail
                         )
                     }
                 }
@@ -1134,6 +1154,9 @@ class PlayerManager(
             data.preferredUserAgent?.takeIf { it.isNotBlank() }?.let {
                 putString(PlaybackService.EXTRA_USER_AGENT, it)
             }
+            data.preferredCookieHeader?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_COOKIE_HEADER, it)
+            }
         }
 
         val mediaItem = buildMediaItem(
@@ -1199,6 +1222,9 @@ class PlayerManager(
             putBoolean(PlaybackService.EXTRA_IS_HLS, true)
             data.preferredUserAgent?.takeIf { it.isNotBlank() }?.let {
                 putString(PlaybackService.EXTRA_USER_AGENT, it)
+            }
+            data.preferredCookieHeader?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_COOKIE_HEADER, it)
             }
         }
 

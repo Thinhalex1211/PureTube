@@ -28,6 +28,10 @@ class PureTubePreferences(context: Context) {
         MutableStateFlow(prefs.getBoolean(KEY_USE_AUTH_FOR_IP_BLOCK, true))
     val useAuthForIpBlock: StateFlow<Boolean> = _useAuthForIpBlock.asStateFlow()
 
+    private val _autoWebViewOnIpBlock =
+        MutableStateFlow(prefs.getBoolean(KEY_AUTO_WEBVIEW_ON_IP_BLOCK, true))
+    val autoWebViewOnIpBlock: StateFlow<Boolean> = _autoWebViewOnIpBlock.asStateFlow()
+
     fun setHideShorts(enabled: Boolean) {
         if (_hideShorts.value == enabled) return
         prefs.edit().putBoolean(KEY_HIDE_SHORTS, enabled).apply()
@@ -52,12 +56,19 @@ class PureTubePreferences(context: Context) {
         _useAuthForIpBlock.value = enabled
     }
 
+    fun setAutoWebViewOnIpBlock(enabled: Boolean) {
+        if (_autoWebViewOnIpBlock.value == enabled) return
+        prefs.edit().putBoolean(KEY_AUTO_WEBVIEW_ON_IP_BLOCK, enabled).apply()
+        _autoWebViewOnIpBlock.value = enabled
+    }
+
     companion object {
         private const val PREFS_NAME = "puretube_prefs"
         private const val KEY_HIDE_SHORTS = "hide_shorts"
         private const val KEY_DEFAULT_WEBVIEW_PLAYBACK = "default_webview_playback"
         private const val KEY_AUTOPLAY_ENABLED = "autoplay_enabled"
         private const val KEY_USE_AUTH_FOR_IP_BLOCK = "use_auth_for_ip_block"
+        private const val KEY_AUTO_WEBVIEW_ON_IP_BLOCK = "auto_webview_on_ip_block"
     }
 }
 

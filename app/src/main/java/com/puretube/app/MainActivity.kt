@@ -99,7 +99,11 @@ class MainActivity : ComponentActivity() {
             context = applicationContext,
             streamRepository = app.streamRepository,
             commentsRepository = app.commentsRepository,
-            initialAutoplayEnabled = preferences.autoplayEnabled.value
+            initialAutoplayEnabled = preferences.autoplayEnabled.value,
+            autoWebViewOnIpBlockProvider = { preferences.autoWebViewOnIpBlock.value },
+            onAutoWebViewFallback = { videoId, watchUrl, _ ->
+                switchToAutoIpBlockWebView(videoId, watchUrl)
+            }
         )
         playerManager.connect()
 
@@ -114,6 +118,7 @@ class MainActivity : ComponentActivity() {
                 stopNativePlayerForWebView()
             }
         )
+        app.streamRepository.webViewPlayerFetcher = webViewController::fetchPlayerViaWebView
 
         isLandscape.value =
             resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -129,6 +134,7 @@ class MainActivity : ComponentActivity() {
             val defaultWebViewPlayback by preferences.defaultWebViewPlayback.collectAsStateWithLifecycle()
             val autoplayEnabled by preferences.autoplayEnabled.collectAsStateWithLifecycle()
             val useAuthForIpBlock by preferences.useAuthForIpBlock.collectAsStateWithLifecycle()
+            val autoWebViewOnIpBlock by preferences.autoWebViewOnIpBlock.collectAsStateWithLifecycle()
             val playlistsVisible by isPlaylistsVisible.collectAsStateWithLifecycle()
             val activeLocalPlaylistId by selectedLocalPlaylistId.collectAsStateWithLifecycle()
             val remotePlState by remotePlaylistState.collectAsStateWithLifecycle()
@@ -182,11 +188,13 @@ class MainActivity : ComponentActivity() {
                             defaultWebViewPlayback = defaultWebViewPlayback,
                             autoplayEnabled = autoplayEnabled,
                             useAuthForIpBlock = useAuthForIpBlock,
+                            autoWebViewOnIpBlock = autoWebViewOnIpBlock,
                             isObscuredByPlayer = isExpandedActive || pipMode || playlistsVisible,
                             onToggleHideShorts = preferences::setHideShorts,
                             onToggleDefaultWebViewPlayback = preferences::setDefaultWebViewPlayback,
                             onToggleAutoplay = ::toggleAutoplayPreference,
                             onToggleUseAuthForIpBlock = preferences::setUseAuthForIpBlock,
+                            onToggleAutoWebViewOnIpBlock = preferences::setAutoWebViewOnIpBlock,
                             onOpenPlaylists = ::openLocalPlaylistsLibrary,
                             onReturnToNativePlayer = { videoId ->
                                 openNativePlayer(
@@ -318,6 +326,7 @@ class MainActivity : ComponentActivity() {
         closePlayerJob?.cancel()
         remotePlaylistJob?.cancel()
         if (!isChangingConfigurations) {
+            (application as PureTubeApp).streamRepository.webViewPlayerFetcher = null
             playerManager.release()
             webViewController.destroy()
         }
@@ -496,6 +505,16 @@ class MainActivity : ComponentActivity() {
         updateSystemBarsVisibility(immersive = false)
     }
 
+    private fun switchToAutoIpBlockWebView(videoId: String, watchUrl: String) {
+        closePlayerJob?.cancel()
+        isClosingPlayer.value = false
+        playerManager.stopPlayback()
+        playerMode.value = PlayerDisplayMode.HIDDEN
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        updateSystemBarsVisibility(immersive = false)
+        webViewController.loadFallbackVideo(videoId, watchUrl, isAutoIpBlock = true)
+    }
+
     private fun switchToWebViewFallback(watchUrl: String) {
         val currentId = playerManager.uiState.value.videoId.ifBlank {
             StreamRepository.extractVideoId(watchUrl).orEmpty()
@@ -507,7 +526,7 @@ class MainActivity : ComponentActivity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         updateSystemBarsVisibility(immersive = false)
         if (currentId.isNotBlank()) {
-            webViewController.loadFallbackVideo(currentId, watchUrl)
+            webViewController.loadFallbackVideo(currentId, watchUrl, isAutoIpBlock = false)
         } else {
             webViewController.syncNativePlayerActive(false)
         }
@@ -560,6 +579,10 @@ class MainActivity : ComponentActivity() {
         }
         if (webViewController.isSearchActive.value) {
             webViewController.closeSearch()
+            return
+        }
+        if (webViewController.fallbackVideoId.value != null) {
+            webViewController.closeFallbackToPreviousPage()
             return
         }
         if (webViewController.isWebViewScrolledDown()) {

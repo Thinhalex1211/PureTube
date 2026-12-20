@@ -131,6 +131,7 @@ data class ExtractedStreamData(
     val muxedFallbackOption: VideoQualityOption?,
     val relatedVideos: List<RelatedVideoItem>,
     val preferredUserAgent: String? = null,
+    val preferredCookieHeader: String? = null,
     val fromAuthenticatedFallback: Boolean = false
 )
 
@@ -147,9 +148,16 @@ sealed interface StreamExtractionState {
         val message: String,
         val isCaptchaOrBlocked: Boolean = false,
         val isLoginRequired: Boolean = false,
+        val diagnosticDetail: String? = null,
         val cause: Throwable? = null
     ) : StreamExtractionState
 }
+
+private class ExtractionDiagnosticException(
+    val t1Diag: String,
+    val t2Diag: String,
+    cause: Throwable
+) : RuntimeException(cause.message, cause)
 
 /**
  * Extracts clean video and audio streams from YouTube using NewPipeExtractor on [Dispatchers.IO].
@@ -176,6 +184,15 @@ class StreamRepository(
 
     @Volatile
     private var prefetchCircuitBroken: Boolean = false
+
+    @Volatile
+    var webViewPlayerFetcher: (
+        suspend (
+            videoId: String,
+            mobileAuth: YouTubeAuthContext,
+            wwwAuth: YouTubeAuthContext
+        ) -> WebViewInnerTubeResult
+    )? = null
 
     fun isPrefetchCircuitBroken(): Boolean = prefetchCircuitBroken
 
@@ -224,14 +241,20 @@ class StreamRepository(
         val nextState = result.fold(
             onSuccess = { StreamExtractionState.Success(it) },
             onFailure = { error ->
-                val loginRequired = isLoginRequiredError(error)
+                val rootError = (error as? ExtractionDiagnosticException)?.cause ?: error
+                val loginRequired = isLoginRequiredError(rootError)
+                val diagDetail = when (error) {
+                    is ExtractionDiagnosticException -> "T1: ${error.t1Diag} | T2: ${error.t2Diag}"
+                    else -> "T1: ${conciseErrorTag(rootError)}"
+                }
                 StreamExtractionState.Error(
                     videoId = videoId,
                     watchUrl = watchUrl,
-                    message = mapErrorMessage(error),
-                    isCaptchaOrBlocked = error is ReCaptchaException || loginRequired,
+                    message = mapErrorMessage(rootError),
+                    isCaptchaOrBlocked = rootError is ReCaptchaException || loginRequired,
                     isLoginRequired = loginRequired,
-                    cause = error
+                    diagnosticDetail = diagDetail,
+                    cause = rootError
                 )
             }
         )
@@ -355,18 +378,26 @@ class StreamRepository(
             } catch (tier1Error: Throwable) {
                 if (isLoginRequiredOrBlocked(tier1Error)) {
                     prefetchCircuitBroken = true
+                    val t1Diag = conciseErrorTag(tier1Error)
                     Log.w(
                         PERF_TAG,
-                        "Tier-1 blocked for $videoId (${tier1Error.javaClass.simpleName}); prefetch circuit breaker tripped"
+                        "Tier-1 blocked for $videoId ($t1Diag); prefetch circuit breaker tripped"
                     )
                     if (useAuthForIpBlockProvider()) {
                         attemptAuthenticatedFallback(
                             videoId = videoId,
                             watchUrl = watchUrl,
-                            tier1Error = tier1Error
+                            tier1Error = tier1Error,
+                            t1Diag = t1Diag
                         )
                     } else {
-                        Result.failure(tier1Error)
+                        Result.failure(
+                            ExtractionDiagnosticException(
+                                t1Diag = t1Diag,
+                                t2Diag = "DISABLED",
+                                cause = tier1Error
+                            )
+                        )
                     }
                 } else {
                     Result.failure(tier1Error)
@@ -868,73 +899,113 @@ class StreamRepository(
         }
     }
 
-    private fun attemptAuthenticatedFallback(
+    private suspend fun attemptAuthenticatedFallback(
         videoId: String,
         watchUrl: String,
-        tier1Error: Throwable
+        tier1Error: Throwable,
+        t1Diag: String
     ): Result<ExtractedStreamData> {
-        val authContext = YouTubeAuthHelper.createAuthContext(YouTubeAuthHelper.YOUTUBE_ORIGIN)
-            ?: return Result.failure(tier1Error)
-
-        // Tier 2a: retry NewPipeExtractor once with ThreadLocal host-scoped Cookie + SAPISIDHASH
-        if (downloader != null) {
-            val tier2a = try {
-                downloader.withAuthContext(authContext) {
-                    val info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
-                    val data = buildExtractedStreamData(
-                        fallbackVideoId = videoId,
-                        watchUrl = watchUrl,
-                        info = info
-                    ).copy(fromAuthenticatedFallback = true)
-                    if (data.qualityOptions.isNotEmpty() || !data.hlsUrl.isNullOrBlank()) {
-                        data
-                    } else {
-                        null
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (t: Throwable) {
-                Log.w(PERF_TAG, "Tier-2a NewPipe auth failed for $videoId (${t.javaClass.simpleName})")
-                null
-            }
-            if (tier2a != null) {
-                putCachedStream(videoId, tier2a)
-                Log.d(PERF_TAG, "Tier-2a authenticated NewPipe succeeded for $videoId")
-                return Result.success(tier2a)
-            }
+        val cookieHeader = YouTubeAuthHelper.readYouTubeCookies()
+        val sapisid = YouTubeAuthHelper.extractSapisid(cookieHeader)
+        if (cookieHeader.isNullOrBlank() || sapisid.isNullOrBlank()) {
+            return Result.failure(
+                ExtractionDiagnosticException(
+                    t1Diag = t1Diag,
+                    t2Diag = "NO_GOOGLE_COOKIE",
+                    cause = tier1Error
+                )
+            )
         }
 
-        // Tier 2b: NewPipe v0.27+ uses VISIONOS client which ignores Web cookies; fetch m.youtube.com
-        // watch page with the signed-in cookie and parse ytInitialPlayerResponse directly.
-        val mobileUa = userAgentProvider()?.takeIf { it.isNotBlank() } ?: FALLBACK_MOBILE_USER_AGENT
-        val mobileAuth = authContext.copy(
+        val mobileAuth = YouTubeAuthContext(
+            cookieHeader = cookieHeader,
+            sapisid = sapisid,
             origin = YouTubeAuthHelper.MOBILE_YOUTUBE_URL,
             authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
-                authContext.sapisid,
+                sapisid,
                 YouTubeAuthHelper.MOBILE_YOUTUBE_URL
             )
         )
-        return try {
-            val parsed = extractViaAuthenticatedMobileWeb(
+        val wwwAuth = YouTubeAuthContext(
+            cookieHeader = cookieHeader,
+            sapisid = sapisid,
+            origin = YouTubeAuthHelper.YOUTUBE_ORIGIN,
+            authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
+                sapisid,
+                YouTubeAuthHelper.YOUTUBE_ORIGIN
+            )
+        )
+
+        val diagParts = mutableListOf<String>()
+
+        // Tier 2a (Primary): run InnerTube /player inside Chromium YouTubeWebView (MWEB -> TV_EMB -> WEB)
+        val wvFetcher = webViewPlayerFetcher
+        if (wvFetcher != null) {
+            val wvResult = try {
+                wvFetcher(videoId, mobileAuth, wwwAuth)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                WebViewInnerTubeResult(ok = false, diagnostic = "wv_err:${t.javaClass.simpleName}")
+            }
+            if (wvResult.ok && !wvResult.playerJson.isNullOrBlank()) {
+                val ua = wvResult.userAgent?.takeIf { it.isNotBlank() }
+                    ?: userAgentProvider()?.takeIf { it.isNotBlank() }
+                    ?: FALLBACK_MOBILE_USER_AGENT
+                val parsed = runCatching {
+                    parsePlayerResponseJson(
+                        videoId = videoId,
+                        watchUrl = watchUrl,
+                        playerJsonStr = wvResult.playerJson,
+                        userAgent = ua,
+                        cookieHeader = cookieHeader
+                    )
+                }.getOrNull()
+                if (parsed != null && (parsed.qualityOptions.isNotEmpty() || !parsed.hlsUrl.isNullOrBlank())) {
+                    putCachedStream(videoId, parsed)
+                    Log.d(PERF_TAG, "Tier-2 WebView (${wvResult.clientName}) succeeded for $videoId")
+                    return Result.success(parsed)
+                }
+                diagParts.add("WV(${wvResult.clientName}):NO_NON_UMP")
+            } else {
+                diagParts.add("WV(${wvResult.diagnostic.ifBlank { "failed" }})")
+            }
+        } else {
+            diagParts.add("WV(unattached)")
+        }
+
+        // Tier 2b (Secondary): OkHttp GET m.youtube.com/watch?v= with merged cookie + X-Goog-AuthUser: 0
+        val mobileUa = userAgentProvider()?.takeIf { it.isNotBlank() } ?: FALLBACK_MOBILE_USER_AGENT
+        val webDiag: String = try {
+            val parsedResult = extractViaAuthenticatedMobileWeb(
                 videoId = videoId,
                 watchUrl = watchUrl,
                 authContext = mobileAuth,
                 userAgent = mobileUa
             )
-            if (parsed != null && (parsed.qualityOptions.isNotEmpty() || !parsed.hlsUrl.isNullOrBlank())) {
-                putCachedStream(videoId, parsed)
-                Log.d(PERF_TAG, "Tier-2b authenticated mobile watch fallback succeeded for $videoId")
-                Result.success(parsed)
-            } else {
-                Result.failure(tier1Error)
+            val data = parsedResult.first
+            if (data != null && (data.qualityOptions.isNotEmpty() || !data.hlsUrl.isNullOrBlank())) {
+                putCachedStream(videoId, data)
+                Log.d(PERF_TAG, "Tier-2b mobile HTML fallback succeeded for $videoId")
+                return Result.success(data)
             }
+            "HTML(${parsedResult.second})"
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (t: Throwable) {
-            Log.w(PERF_TAG, "Tier-2b authenticated mobile fallback failed for $videoId (${t.javaClass.simpleName})")
-            Result.failure(tier1Error)
+            "HTML(${t.javaClass.simpleName})"
         }
+        diagParts.add(webDiag)
+
+        val combinedT2 = diagParts.joinToString("; ")
+        Log.w(PERF_TAG, "Tier-2 failed for $videoId -> T1: $t1Diag | T2: $combinedT2")
+        return Result.failure(
+            ExtractionDiagnosticException(
+                t1Diag = t1Diag,
+                t2Diag = combinedT2,
+                cause = tier1Error
+            )
+        )
     }
 
     private fun extractViaAuthenticatedMobileWeb(
@@ -942,8 +1013,8 @@ class StreamRepository(
         watchUrl: String,
         authContext: YouTubeAuthContext,
         userAgent: String
-    ): ExtractedStreamData? {
-        if (!YOUTUBE_ID_REGEX.matches(videoId)) return null
+    ): Pair<ExtractedStreamData?, String> {
+        if (!YOUTUBE_ID_REGEX.matches(videoId)) return null to "bad_id"
         val locale = Locale.getDefault()
         val hl = locale.language.takeIf { it.isNotBlank() } ?: "vi"
         val gl = locale.country.takeIf { it.length == 2 } ?: "VN"
@@ -958,15 +1029,49 @@ class StreamRepository(
             .header("Origin", authContext.origin)
             .header("Referer", "${authContext.origin}/")
             .header("X-Origin", authContext.origin)
+            .header("X-Goog-AuthUser", "0")
             .header("Authorization", authContext.authorizationHeader)
             .build()
 
-        val html = PureTubeHttpClient.instance.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            response.body.string()
+        val (httpCode, html) = PureTubeHttpClient.instance.newCall(request).execute().use { response ->
+            val body = if (response.isSuccessful) response.body.string() else ""
+            response.code to body
+        }
+        if (httpCode !in 200..299 || html.isBlank()) {
+            return null to "HTTP$httpCode"
         }
 
-        val playerJsonStr = extractAssignedJsonObject(html, "ytInitialPlayerResponse") ?: return null
+        val playerJsonStr = extractAssignedJsonObject(html, "ytInitialPlayerResponse")
+            ?: return null to "no_player_json"
+        val playerJson = JSONObject(playerJsonStr)
+        val playabilityStatus = playerJson.optJSONObject("playabilityStatus")
+        val status = playabilityStatus?.optString("status").orEmpty().ifBlank { "UNKNOWN" }
+        if (!status.equals("OK", ignoreCase = true)) {
+            val reason = playabilityStatus?.optString("reason").orEmpty().take(36)
+            return null to if (reason.isNotBlank()) "$status($reason)" else status
+        }
+
+        val parsed = parsePlayerResponseJson(
+            videoId = videoId,
+            watchUrl = watchUrl,
+            playerJsonStr = playerJsonStr,
+            userAgent = userAgent,
+            cookieHeader = authContext.cookieHeader
+        )
+        return if (parsed != null && (parsed.qualityOptions.isNotEmpty() || !parsed.hlsUrl.isNullOrBlank())) {
+            parsed to "OK"
+        } else {
+            null to "NO_NON_UMP"
+        }
+    }
+
+    private fun parsePlayerResponseJson(
+        videoId: String,
+        watchUrl: String,
+        playerJsonStr: String,
+        userAgent: String,
+        cookieHeader: String
+    ): ExtractedStreamData? {
         val playerJson = JSONObject(playerJsonStr)
         val playabilityStatus = playerJson.optJSONObject("playabilityStatus")
         val status = playabilityStatus?.optString("status").orEmpty()
@@ -975,7 +1080,8 @@ class StreamRepository(
         }
 
         val streamingData = playerJson.optJSONObject("streamingData") ?: return null
-        val hlsUrl = streamingData.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
+        val hlsUrl = streamingData.optString("hlsManifestUrl")
+            .takeIf { it.isNotBlank() && !isUmpSabrUrl(it) }
 
         val videoDetails = playerJson.optJSONObject("videoDetails")
         val microformat = playerJson.optJSONObject("microformat")
@@ -1033,6 +1139,7 @@ class StreamRepository(
             muxedFallbackOption = muxedFallback,
             relatedVideos = emptyList(),
             preferredUserAgent = userAgent,
+            preferredCookieHeader = cookieHeader,
             fromAuthenticatedFallback = true
         )
     }
@@ -1240,12 +1347,19 @@ class StreamRepository(
             "$rawUrl$sep$sigParam=${URLEncoder.encode(decodedSig, Charsets.UTF_8.name())}"
         }
 
-        return runCatching {
+        val finalUrl = runCatching {
             YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(
                 videoId,
                 baseResolved
             )
         }.getOrDefault(baseResolved)
+        return finalUrl.takeIf { it.isNotBlank() && !isUmpSabrUrl(it) }
+    }
+
+    private fun isUmpSabrUrl(rawUrl: String): Boolean {
+        val lower = rawUrl.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return true
+        return UMP_OR_SABR_REGEX.containsMatchIn(lower)
     }
 
     private fun parseFormEncodedParams(raw: String): Map<String, String> {
@@ -1397,6 +1511,19 @@ class StreamRepository(
         val isOriginal: Boolean
     )
 
+    private fun conciseErrorTag(error: Throwable): String {
+        val msg = error.message.orEmpty()
+        val lower = msg.lowercase()
+        return when {
+            lower.contains("login_required") -> "LOGIN_REQUIRED"
+            lower.contains("sign in to confirm") -> "SIGN_IN_CONFIRM"
+            lower.contains("blocked anonymous") -> "BLOCKED_ANON"
+            error is ReCaptchaException || lower.contains("429") -> "HTTP_429"
+            error is IOException -> "IO_ERR(${error.javaClass.simpleName})"
+            else -> error.javaClass.simpleName
+        }
+    }
+
     private fun mapErrorMessage(error: Throwable): String = when {
         isLoginRequiredError(error) ->
             "YouTube đang tạm chặn tải ẩn danh từ IP mạng này (LOGIN_REQUIRED)."
@@ -1422,6 +1549,7 @@ class StreamRepository(
         private const val MAX_PLAYLIST_PAGES = 4
         private const val FALLBACK_MOBILE_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private val UMP_OR_SABR_REGEX = Regex("(?:[?&]|%3f|%26)(?:ump|sabr)(?:=|%3d)1(?:[&#]|%26|$)")
         private val CODECS_PARAM_REGEX = Regex("codecs=\"([^\"]+)\"")
         private val VI_DATE_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("d 'thg' M, yyyy", Locale.forLanguageTag("vi-VN"))

@@ -14,6 +14,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -63,6 +64,7 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -127,16 +129,25 @@ import com.puretube.app.data.adblock.AdBlockFilter
 import com.puretube.app.data.adblock.CosmeticCss
 import com.puretube.app.data.extractor.InitialVideoPreview
 import com.puretube.app.data.extractor.StreamRepository
+import com.puretube.app.data.extractor.WebViewInnerTubeResult
+import com.puretube.app.data.extractor.YouTubeAuthContext
 import com.puretube.app.data.extractor.YouTubeAuthHelper
 import com.puretube.app.data.updater.AppUpdateChecker
 import com.puretube.app.data.updater.UpdateCheckResult
 import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 
 /**
  * Main-thread controller managing PureTube's embedded YouTube [WebView],
@@ -191,6 +202,263 @@ class YouTubeWebViewController(
 
     private val _fallbackVideoId = MutableStateFlow<String?>(null)
     val fallbackVideoId: StateFlow<String?> = _fallbackVideoId.asStateFlow()
+
+    private val _isAutoIpBlockFallback = MutableStateFlow(false)
+    val isAutoIpBlockFallback: StateFlow<Boolean> = _isAutoIpBlockFallback.asStateFlow()
+
+    private val pendingInnerTubeRequests =
+        ConcurrentHashMap<String, CompletableDeferred<WebViewInnerTubeResult>>()
+
+    internal val innerTubeBridge = object {
+        @JavascriptInterface
+        fun onResult(requestId: String?, payloadJson: String?) {
+            if (requestId.isNullOrBlank()) return
+            val deferred = pendingInnerTubeRequests.remove(requestId) ?: return
+            val parsed = parseInnerTubeBridgePayload(payloadJson)
+            deferred.complete(parsed)
+        }
+    }
+
+    private fun parseInnerTubeBridgePayload(raw: String?): WebViewInnerTubeResult {
+        if (raw.isNullOrBlank()) {
+            return WebViewInnerTubeResult(ok = false, diagnostic = "empty_js_payload")
+        }
+        return runCatching {
+            val obj = JSONObject(raw)
+            WebViewInnerTubeResult(
+                ok = obj.optBoolean("ok", false),
+                clientName = obj.optString("clientName"),
+                playerJson = obj.optString("playerJson").takeIf { it.isNotBlank() },
+                diagnostic = obj.optString("diagnostic"),
+                userAgent = obj.optString("userAgent").takeIf { it.isNotBlank() }
+            )
+        }.getOrElse { err ->
+            WebViewInnerTubeResult(ok = false, diagnostic = "bridge_parse:${err.javaClass.simpleName}")
+        }
+    }
+
+    suspend fun fetchPlayerViaWebView(
+        videoId: String,
+        mobileAuth: YouTubeAuthContext,
+        wwwAuth: YouTubeAuthContext
+    ): WebViewInnerTubeResult {
+        val requestId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<WebViewInnerTubeResult>()
+        pendingInnerTubeRequests[requestId] = deferred
+
+        var temporarilyResumed = false
+        try {
+            val dispatchError = withContext(Dispatchers.Main.immediate) {
+                val wv = webView ?: return@withContext "no_webview"
+                if (!isYouTubeHost(wv.url)) {
+                    return@withContext "webview_not_on_youtube"
+                }
+                if (isWebViewPaused) {
+                    temporarilyResumed = true
+                    resumeWebViewIfPaused(wv)
+                }
+                val script = buildWebViewInnerTubeFetchScript(
+                    requestId = requestId,
+                    videoId = videoId,
+                    mobileAuthHeader = mobileAuth.authorizationHeader,
+                    wwwAuthHeader = wwwAuth.authorizationHeader
+                )
+                wv.evaluateJavascript(script, null)
+                null
+            }
+            if (dispatchError != null) {
+                pendingInnerTubeRequests.remove(requestId)
+                return WebViewInnerTubeResult(ok = false, diagnostic = dispatchError)
+            }
+
+            return withTimeoutOrNull(INNERTUBE_WEBVIEW_TIMEOUT_MS) {
+                deferred.await()
+            } ?: WebViewInnerTubeResult(ok = false, diagnostic = "webview_fetch_timeout")
+        } finally {
+            pendingInnerTubeRequests.remove(requestId)
+            if (temporarilyResumed) {
+                withContext(Dispatchers.Main.immediate) {
+                    val wv = webView
+                    if (wv != null && isNativePlayerActive && _fallbackVideoId.value == null) {
+                        pauseWebViewIfActive(wv)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildWebViewInnerTubeFetchScript(
+        requestId: String,
+        videoId: String,
+        mobileAuthHeader: String,
+        wwwAuthHeader: String
+    ): String {
+        val qReq = JSONObject.quote(requestId)
+        val qVid = JSONObject.quote(videoId)
+        val qMobileAuth = JSONObject.quote(mobileAuthHeader)
+        val qWwwAuth = JSONObject.quote(wwwAuthHeader)
+        return """
+            (function() {
+                var reqId = $qReq;
+                var vid = $qVid;
+                var mAuth = $qMobileAuth;
+                var wAuth = $qWwwAuth;
+                function finish(obj) {
+                    try {
+                        if (window.PureTubeInnerTube && window.PureTubeInnerTube.onResult) {
+                            window.PureTubeInnerTube.onResult(reqId, JSON.stringify(obj));
+                        }
+                    } catch (e) {}
+                }
+                (async function() {
+                    var diags = [];
+                    var origin = window.location.origin || 'https://m.youtube.com';
+                    var authHeader = origin.indexOf('m.youtube.com') !== -1 ? mAuth : wAuth;
+                    var ua = navigator.userAgent || '';
+                    try {
+                        var cfg = (window.ytcfg && window.ytcfg.get) ? window.ytcfg : null;
+                        var apiKey = (cfg && cfg.get('INNERTUBE_API_KEY')) || '';
+                        var visitorData = (cfg && cfg.get('VISITOR_DATA')) || '';
+                        var baseCtx = (cfg && cfg.get('INNERTUBE_CONTEXT')) || {};
+                        var baseClient = (baseCtx && baseCtx.client) || {};
+                        var hl = baseClient.hl || 'vi';
+                        var gl = baseClient.gl || 'VN';
+                        var sts = (cfg && cfg.get('STS')) || undefined;
+                        var mwebVer = (cfg && cfg.get('INNERTUBE_CLIENT_VERSION')) || '2.20261201.00.00';
+
+                        function hasPlayableNonUmp(json) {
+                            var sd = json && json.streamingData;
+                            if (!sd) return false;
+                            if (sd.hlsManifestUrl) return true;
+                            var lists = [sd.formats || [], sd.adaptiveFormats || []];
+                            for (var l = 0; l < lists.length; l++) {
+                                var arr = lists[l];
+                                for (var i = 0; i < arr.length; i++) {
+                                    var it = arr[i];
+                                    var u = (it && it.url) || '';
+                                    var c = (it && (it.signatureCipher || it.cipher)) || '';
+                                    var check = u || c;
+                                    if (!check) continue;
+                                    if (check.indexOf('ump=1') === -1 && check.indexOf('ump%3D1') === -1 && check.indexOf('sabr=1') === -1) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        }
+
+                        var endpoint = origin + '/youtubei/v1/player?prettyPrint=false' + (apiKey ? ('&key=' + encodeURIComponent(apiKey)) : '');
+                        var playbackCtx = {
+                            contentPlaybackContext: Object.assign({ html5Preference: 'HTML5_PREF_WANTS' }, sts ? { signatureTimestamp: sts } : {})
+                        };
+
+                        var clients = [
+                            {
+                                name: 'MWEB',
+                                client: {
+                                    clientName: 'MWEB',
+                                    clientVersion: mwebVer,
+                                    hl: hl,
+                                    gl: gl,
+                                    visitorData: visitorData || undefined
+                                },
+                                thirdParty: null
+                            },
+                            {
+                                name: 'TVHTML5_EMB',
+                                client: {
+                                    clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+                                    clientVersion: '2.0',
+                                    hl: hl,
+                                    gl: gl,
+                                    visitorData: visitorData || undefined
+                                },
+                                thirdParty: { embedUrl: 'https://www.youtube.com/' }
+                            },
+                            {
+                                name: 'WEB',
+                                client: {
+                                    clientName: 'WEB',
+                                    clientVersion: mwebVer,
+                                    hl: hl,
+                                    gl: gl,
+                                    visitorData: visitorData || undefined
+                                },
+                                thirdParty: null
+                            }
+                        ];
+
+                        for (var idx = 0; idx < clients.length; idx++) {
+                            var entry = clients[idx];
+                            try {
+                                var bodyObj = {
+                                    context: Object.assign({ client: entry.client }, entry.thirdParty ? { thirdParty: entry.thirdParty } : {}),
+                                    videoId: vid,
+                                    playbackContext: playbackCtx,
+                                    contentCheckOk: true,
+                                    racyCheckOk: true
+                                };
+                                var headers = {
+                                    'Content-Type': 'application/json',
+                                    'X-Goog-AuthUser': '0',
+                                    'X-Origin': origin
+                                };
+                                if (authHeader) headers['Authorization'] = authHeader;
+                                if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+
+                                var resp = await fetch(endpoint, {
+                                    method: 'POST',
+                                    credentials: 'include',
+                                    headers: headers,
+                                    body: JSON.stringify(bodyObj)
+                                });
+                                if (!resp.ok) {
+                                    diags.push(entry.name + ':HTTP' + resp.status);
+                                    continue;
+                                }
+                                var data = await resp.json();
+                                var ps = data && data.playabilityStatus;
+                                var status = (ps && ps.status) || 'UNKNOWN';
+                                if (status === 'OK' && hasPlayableNonUmp(data)) {
+                                    finish({
+                                        ok: true,
+                                        clientName: entry.name,
+                                        playerJson: JSON.stringify(data),
+                                        diagnostic: diags.concat([entry.name + ':OK']).join(', '),
+                                        userAgent: ua
+                                    });
+                                    return;
+                                }
+                                var reason = (ps && ps.reason) ? String(ps.reason).slice(0, 36) : '';
+                                if (status === 'OK') {
+                                    diags.push(entry.name + ':OK_UMP_ONLY');
+                                } else {
+                                    diags.push(entry.name + ':' + status + (reason ? '(' + reason + ')' : ''));
+                                }
+                            } catch (clientErr) {
+                                diags.push(entry.name + ':ERR(' + String(clientErr && clientErr.message || clientErr).slice(0, 28) + ')');
+                            }
+                        }
+                        finish({
+                            ok: false,
+                            clientName: '',
+                            playerJson: null,
+                            diagnostic: diags.join(', ') || 'no_client_succeeded',
+                            userAgent: ua
+                        });
+                    } catch (e) {
+                        finish({
+                            ok: false,
+                            clientName: '',
+                            playerJson: null,
+                            diagnostic: 'js_err:' + String(e && e.message || e).slice(0, 48),
+                            userAgent: ua
+                        });
+                    }
+                })();
+            })();
+        """.trimIndent()
+    }
 
     private val _bottomBarHeightDp = MutableStateFlow(DEFAULT_BOTTOM_BAR_DP)
     val bottomBarHeightDp: StateFlow<Int> = _bottomBarHeightDp.asStateFlow()
@@ -396,10 +664,11 @@ class YouTubeWebViewController(
      *
      * Loads `m.youtube.com` directly to avoid `www.youtube.com -> m.youtube.com` redirects.
      */
-    fun loadFallbackVideo(videoId: String, watchUrl: String) {
+    fun loadFallbackVideo(videoId: String, watchUrl: String, isAutoIpBlock: Boolean = false) {
         val resolvedId = StreamRepository.extractVideoId(watchUrl) ?: videoId
         isNativePlayerActive = false
         _fallbackVideoId.value = resolvedId
+        _isAutoIpBlockFallback.value = isAutoIpBlock
         bridge.bypassVideoId = resolvedId
 
         val timestamp = runCatching { Uri.parse(watchUrl).getQueryParameter("t") }.getOrNull()
@@ -419,6 +688,17 @@ class YouTubeWebViewController(
         }
     }
 
+    fun closeFallbackToPreviousPage() {
+        val wv = webView
+        pauseWebVideos()
+        clearFallbackMode()
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            wv?.loadUrl(HOME_URL)
+        }
+    }
+
     fun openGoogleSignIn() {
         isNativePlayerActive = false
         clearFallbackMode()
@@ -430,6 +710,7 @@ class YouTubeWebViewController(
 
     fun clearFallbackMode() {
         _fallbackVideoId.value = null
+        _isAutoIpBlockFallback.value = false
         bridge.bypassVideoId = null
         webView?.evaluateJavascript(
             VideoClickBridge.buildInterceptorScript(null, latestDefaultWebViewPlayback),
@@ -523,10 +804,15 @@ class YouTubeWebViewController(
 
     fun destroy() {
         mainHandler.removeCallbacks(refreshTimeoutRunnable)
+        pendingInnerTubeRequests.values.forEach {
+            it.complete(WebViewInnerTubeResult(ok = false, diagnostic = "webview_destroyed"))
+        }
+        pendingInnerTubeRequests.clear()
         CookieManager.getInstance().flush()
         webView?.let { wv ->
             wv.stopLoading()
             wv.removeJavascriptInterface(VideoClickBridge.BRIDGE_NAME)
+            wv.removeJavascriptInterface(INNERTUBE_BRIDGE_NAME)
             wv.destroy()
         }
         webView = null
@@ -648,6 +934,8 @@ class YouTubeWebViewController(
         private const val TOP_SLOP_PX = 2
         private const val BACK_TO_TOP_THRESHOLD_PX = 150
         private const val PULL_REFRESH_TIMEOUT_MS = 6_000L
+        private const val INNERTUBE_WEBVIEW_TIMEOUT_MS = 6_500L
+        const val INNERTUBE_BRIDGE_NAME = "PureTubeInnerTube"
     }
 }
 
@@ -709,11 +997,13 @@ fun YouTubeBrowserScreen(
     defaultWebViewPlayback: Boolean,
     autoplayEnabled: Boolean,
     useAuthForIpBlock: Boolean,
+    autoWebViewOnIpBlock: Boolean,
     isObscuredByPlayer: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
     onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
     onToggleAutoplay: (Boolean) -> Unit,
     onToggleUseAuthForIpBlock: (Boolean) -> Unit,
+    onToggleAutoWebViewOnIpBlock: (Boolean) -> Unit,
     onOpenPlaylists: () -> Unit,
     onReturnToNativePlayer: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -722,6 +1012,7 @@ fun YouTubeBrowserScreen(
     val isPullRefreshing by controller.isPullRefreshing.collectAsStateWithLifecycle()
     val loadingProgress by controller.loadingProgress.collectAsStateWithLifecycle()
     val fallbackVideoId by controller.fallbackVideoId.collectAsStateWithLifecycle()
+    val isAutoIpBlockFallback by controller.isAutoIpBlockFallback.collectAsStateWithLifecycle()
     val isSearchActive by controller.isSearchActive.collectAsStateWithLifecycle()
     val lastSearchQuery by controller.lastSearchQuery.collectAsStateWithLifecycle()
 
@@ -831,12 +1122,13 @@ fun YouTubeBrowserScreen(
 
             fallbackVideoId?.let { videoId ->
                 FallbackBanner(
+                    isAutoIpBlock = isAutoIpBlockFallback,
                     onReturnToNative = {
                         controller.pauseWebVideos()
                         controller.clearFallbackMode()
                         onReturnToNativePlayer(videoId)
                     },
-                    onDismiss = controller::clearFallbackMode
+                    onDismiss = controller::closeFallbackToPreviousPage
                 )
             }
         }
@@ -933,10 +1225,12 @@ fun YouTubeBrowserScreen(
             defaultWebViewPlayback = defaultWebViewPlayback,
             autoplayEnabled = autoplayEnabled,
             useAuthForIpBlock = useAuthForIpBlock,
+            autoWebViewOnIpBlock = autoWebViewOnIpBlock,
             onToggleHideShorts = onToggleHideShorts,
             onToggleDefaultWebViewPlayback = onToggleDefaultWebViewPlayback,
             onToggleAutoplay = onToggleAutoplay,
             onToggleUseAuthForIpBlock = onToggleUseAuthForIpBlock,
+            onToggleAutoWebViewOnIpBlock = onToggleAutoWebViewOnIpBlock,
             onDismiss = { showSettingsSheet = false }
         )
     }
@@ -967,6 +1261,10 @@ private fun configureYouTubeWebView(
         webView.settings.userAgentString
 
     webView.addJavascriptInterface(controller.bridge, VideoClickBridge.BRIDGE_NAME)
+    webView.addJavascriptInterface(
+        controller.innerTubeBridge,
+        YouTubeWebViewController.INNERTUBE_BRIDGE_NAME
+    )
     webView.setOnScrollChangeListener { _, _, scrollY, _, _ ->
         controller.onNativeWebViewScrollChanged(scrollY)
     }
@@ -1370,25 +1668,31 @@ private fun SearchSuggestionRow(
 
 @Composable
 private fun FallbackBanner(
+    isAutoIpBlock: Boolean,
     onReturnToNative: () -> Unit,
     onDismiss: () -> Unit
 ) {
     Surface(
-        color = Color(0xFF20202A),
+        color = Color(0xFF1A1B24),
         contentColor = Color.White,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .heightIn(min = 42.dp)
+                .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = "Đang phát qua WebView (đã lọc quảng cáo)",
-                style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.85f),
+                text = if (isAutoIpBlock) {
+                    "Đang phát qua chế độ vượt chặn IP"
+                } else {
+                    "Đang phát qua WebView (đã lọc quảng cáo)"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.88f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -1399,22 +1703,24 @@ private fun FallbackBanner(
                     containerColor = BrowserAccentRed.copy(alpha = 0.22f),
                     contentColor = Color.White
                 ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                modifier = Modifier.heightIn(min = 48.dp)
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.heightIn(min = 34.dp)
             ) {
                 Text(
-                    text = "Trình phát Native",
-                    style = MaterialTheme.typography.labelMedium
+                    text = "Thử lại Native",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold
                 )
             }
             IconButton(
                 onClick = onDismiss,
-                modifier = Modifier.size(48.dp)
+                modifier = Modifier.size(40.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Tắt chế độ dự phòng",
-                    tint = Color.White.copy(alpha = 0.80f)
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "Thu gọn và quay về trang trước",
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
@@ -1429,10 +1735,12 @@ private fun PureTubeSettingsSheet(
     defaultWebViewPlayback: Boolean,
     autoplayEnabled: Boolean,
     useAuthForIpBlock: Boolean,
+    autoWebViewOnIpBlock: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
     onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
     onToggleAutoplay: (Boolean) -> Unit,
     onToggleUseAuthForIpBlock: (Boolean) -> Unit,
+    onToggleAutoWebViewOnIpBlock: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1499,6 +1807,13 @@ private fun PureTubeSettingsSheet(
                 subtitle = "Tự động thử lại bằng cookie Google sẵn có (chỉ gửi tới miền YouTube) khi gặp LOGIN_REQUIRED",
                 checked = useAuthForIpBlock,
                 onCheckedChange = onToggleUseAuthForIpBlock
+            )
+
+            SettingsSwitchCard(
+                title = "Tự động chuyển sang WebView không quảng cáo khi bị chặn IP",
+                subtitle = "Khi cả Tầng 1 và Tầng 2 đều bị YouTube chặn, mở thẳng chế độ phát vượt chặn IP không quảng cáo",
+                checked = autoWebViewOnIpBlock,
+                onCheckedChange = onToggleAutoWebViewOnIpBlock
             )
 
             Surface(

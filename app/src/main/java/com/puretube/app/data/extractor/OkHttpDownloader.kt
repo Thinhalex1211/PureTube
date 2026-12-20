@@ -56,6 +56,17 @@ data class YouTubeAuthContext(
 )
 
 /**
+ * Response returned from Chromium `fetch('/youtubei/v1/player')` inside `YouTubeWebView`.
+ */
+data class WebViewInnerTubeResult(
+    val ok: Boolean,
+    val clientName: String = "",
+    val playerJson: String? = null,
+    val diagnostic: String = "",
+    val userAgent: String? = null
+)
+
+/**
  * Reads the WebView Google session from [CookieManager] without logging or leaking cookies
  * outside YouTube domains (`*.youtube.com` and `youtubei.googleapis.com`).
  */
@@ -74,11 +85,26 @@ object YouTubeAuthHelper {
     fun readYouTubeCookies(): String? {
         return runCatching {
             val manager = CookieManager.getInstance()
-            val primary = manager.getCookie(YOUTUBE_ORIGIN)?.trim()
-            if (!primary.isNullOrBlank()) {
-                primary
+            val merged = LinkedHashMap<String, String>()
+            fun mergeFrom(raw: String?) {
+                if (raw.isNullOrBlank()) return
+                raw.split(';').forEach { segment ->
+                    val idx = segment.indexOf('=')
+                    if (idx > 0) {
+                        val key = segment.substring(0, idx).trim()
+                        val value = segment.substring(idx + 1).trim()
+                        if (key.isNotEmpty() && value.isNotEmpty()) {
+                            merged[key] = value
+                        }
+                    }
+                }
+            }
+            mergeFrom(manager.getCookie(YOUTUBE_ORIGIN))
+            mergeFrom(manager.getCookie(MOBILE_YOUTUBE_URL))
+            if (merged.isEmpty()) {
+                null
             } else {
-                manager.getCookie(MOBILE_YOUTUBE_URL)?.trim()?.takeIf { it.isNotBlank() }
+                merged.entries.joinToString("; ") { (k, v) -> "$k=$v" }
             }
         }.getOrNull()
     }

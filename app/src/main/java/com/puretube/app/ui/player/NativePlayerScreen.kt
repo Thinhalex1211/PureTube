@@ -141,6 +141,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
@@ -1150,6 +1151,7 @@ fun NativePlayerContent(
             if (!isInPipMode && !isMiniActive && uiState.errorMessage != null) {
                 CompactVideoErrorOverlay(
                     message = uiState.errorMessage,
+                    diagnosticDetail = uiState.diagnosticDetail,
                     isFullscreen = isLandscape,
                     canFallbackToWebView = uiState.canFallbackToWebView,
                     showGoogleSignInHint = uiState.showGoogleSignInHint,
@@ -2623,6 +2625,7 @@ private fun ThumbnailLoadingCover(
 @Composable
 private fun CompactVideoErrorOverlay(
     message: String,
+    diagnosticDetail: String?,
     isFullscreen: Boolean,
     canFallbackToWebView: Boolean,
     showGoogleSignInHint: Boolean,
@@ -2631,6 +2634,8 @@ private fun CompactVideoErrorOverlay(
     onOpenGoogleSignIn: () -> Unit,
     onBack: () -> Unit
 ) {
+    var expandDiagnostic by remember(diagnosticDetail) { mutableStateOf(false) }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -2723,7 +2728,7 @@ private fun CompactVideoErrorOverlay(
                 TextButton(
                     onClick = onOpenGoogleSignIn,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.heightIn(min = 36.dp)
+                    modifier = Modifier.heightIn(min = 34.dp)
                 ) {
                     Text(
                         text = "Đăng nhập Google",
@@ -2731,6 +2736,20 @@ private fun CompactVideoErrorOverlay(
                         color = Color(0xFF60A5FA)
                     )
                 }
+            }
+            if (!diagnosticDetail.isNullOrBlank()) {
+                Text(
+                    text = diagnosticDetail,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = Color.White.copy(alpha = 0.56f),
+                    textAlign = TextAlign.Center,
+                    maxLines = if (expandDiagnostic) 4 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { expandDiagnostic = !expandDiagnostic }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
             }
         }
     }

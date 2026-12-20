@@ -308,10 +308,25 @@ class PlaybackService : MediaSessionService() {
             val audioUrl = extras?.getString(EXTRA_AUDIO_URL)
             val isHls = extras?.getBoolean(EXTRA_IS_HLS, false) == true
             val customUserAgent = extras?.getString(EXTRA_USER_AGENT)?.takeIf { it.isNotBlank() }
-            val activeDataSourceFactory: HttpDataSource.Factory = if (customUserAgent != null) {
-                ChunkedHttpDataSource.Factory(
-                    OkHttpDataSource.Factory(PureTubeHttpClient.instance).setUserAgent(customUserAgent)
-                )
+            val customCookie = extras?.getString(EXTRA_COOKIE_HEADER)?.takeIf { it.isNotBlank() }
+            val activeDataSourceFactory: HttpDataSource.Factory = if (
+                customUserAgent != null || customCookie != null
+            ) {
+                val perSourceOkHttp = OkHttpDataSource.Factory(PureTubeHttpClient.instance).apply {
+                    if (customUserAgent != null) {
+                        setUserAgent(customUserAgent)
+                    }
+                    if (customCookie != null) {
+                        setDefaultRequestProperties(
+                            mapOf(
+                                "Cookie" to customCookie,
+                                "Origin" to "https://m.youtube.com",
+                                "Referer" to "https://m.youtube.com/"
+                            )
+                        )
+                    }
+                }
+                ChunkedHttpDataSource.Factory(perSourceOkHttp)
             } else {
                 httpDataSourceFactory
             }
@@ -342,14 +357,14 @@ class PlaybackService : MediaSessionService() {
                     .setUri(videoUrl)
                     .setMimeType(MimeTypes.APPLICATION_M3U8)
                     .build()
-                return if (customUserAgent != null) {
+                return if (customUserAgent != null || customCookie != null) {
                     DefaultMediaSourceFactory(activeDataSourceFactory).createMediaSource(hlsItem)
                 } else {
                     delegate.createMediaSource(hlsItem)
                 }
             }
 
-            return if (customUserAgent != null) {
+            return if (customUserAgent != null || customCookie != null) {
                 DefaultMediaSourceFactory(activeDataSourceFactory).createMediaSource(mediaItem)
             } else {
                 delegate.createMediaSource(mediaItem)
@@ -534,5 +549,6 @@ class PlaybackService : MediaSessionService() {
         const val EXTRA_VIDEO_MIME = "puretube_video_mime"
         const val EXTRA_AUDIO_MIME = "puretube_audio_mime"
         const val EXTRA_USER_AGENT = "puretube_user_agent"
+        const val EXTRA_COOKIE_HEADER = "puretube_cookie_header"
     }
 }
