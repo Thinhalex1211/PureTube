@@ -47,7 +47,10 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * Lightweight preview metadata captured immediately at click time so the player displays
@@ -134,7 +137,9 @@ data class ExtractedStreamData(
     val preferredUserAgent: String? = null,
     val preferredCookieHeader: String? = null,
     val fromAuthenticatedFallback: Boolean = false,
-    val sourceClientName: String? = null
+    val sourceClientName: String? = null,
+    val authProfile: StreamAuthProfile? = null,
+    val preferHlsPlayback: Boolean = false
 )
 
 /**
@@ -175,11 +180,24 @@ class StreamRepository(
     private val nowMsProvider: () -> Long = { System.nanoTime() / 1_000_000L },
     private val downloader: OkHttpDownloader? = null,
     private val useAuthForIpBlockProvider: () -> Boolean = { true },
-    private val userAgentProvider: () -> String? = { null }
+    private val userAgentProvider: () -> String? = { null },
+    private val poTokenMinter: (suspend (videoId: String) -> Boolean)? = null
 ) {
     private val repoScope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val _extractionState = MutableStateFlow<StreamExtractionState>(StreamExtractionState.Idle)
     val extractionState: StateFlow<StreamExtractionState> = _extractionState.asStateFlow()
+
+    private val _lastSourceDiagnostic = MutableStateFlow("")
+    val lastSourceDiagnostic: StateFlow<String> = _lastSourceDiagnostic.asStateFlow()
+
+    private val probeClient by lazy {
+        PureTubeHttpClient.instance.newBuilder()
+            .connectTimeout(FAST_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(FAST_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(FAST_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .callTimeout(FAST_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     private val latestRequestToken = AtomicLong(0L)
     private val hasHardwareAv1Decoder: Boolean by lazy { detectHardwareAv1Support() }
@@ -191,8 +209,11 @@ class StreamRepository(
     var webViewPlayerFetcher: (
         suspend (
             videoId: String,
-            mobileAuth: YouTubeAuthContext,
-            wwwAuth: YouTubeAuthContext,
+            mobileAuth: YouTubeAuthContext?,
+            wwwAuth: YouTubeAuthContext?,
+            useAuth: Boolean,
+            poToken: String?,
+            visitorData: String?,
             excludedClients: Set<String>
         ) -> WebViewInnerTubeResult
     )? = null
@@ -261,8 +282,8 @@ class StreamRepository(
                 val rootError = (error as? ExtractionDiagnosticException)?.cause ?: error
                 val loginRequired = isLoginRequiredError(rootError)
                 val diagDetail = when (error) {
-                    is ExtractionDiagnosticException -> "T1: ${error.t1Diag} | T2: ${error.t2Diag}"
-                    else -> "T1: ${conciseErrorTag(rootError)}"
+                    is ExtractionDiagnosticException -> "Native lỗi: T1=${error.t1Diag} | ${error.t2Diag}"
+                    else -> "T1=${conciseErrorTag(rootError)}"
                 }
                 StreamExtractionState.Error(
                     videoId = videoId,
@@ -376,7 +397,7 @@ class StreamRepository(
         }
         val created = repoScope.async {
             try {
-                // Skip anonymous Tier-1 call when retrying specifically for an alternate Tier-2 client
+                // Skip anonymous Tier-1 call when retrying specifically for an alternate Native client
                 if (excludedClients.isNotEmpty()) {
                     throw IllegalStateException("SKIP_TIER1_FOR_CLIENT_RETRY (LOGIN_REQUIRED)")
                 }
@@ -385,7 +406,14 @@ class StreamRepository(
                     fallbackVideoId = videoId,
                     watchUrl = watchUrl,
                     info = streamInfo
-                ).copy(sourceClientName = "NEWPIPE")
+                ).copy(
+                    sourceClientName = "NEWPIPE",
+                    authProfile = StreamAuthProfile(
+                        clientName = "NEWPIPE",
+                        sendCookies = false,
+                        disableQueryRange = false
+                    )
+                )
 
                 val hasPlayableSource = data.qualityOptions.isNotEmpty() ||
                     !data.hlsUrl.isNullOrBlank()
@@ -394,36 +422,35 @@ class StreamRepository(
                         IllegalStateException("Không tìm thấy luồng phát khả dụng cho video này.")
                     )
                 } else {
+                    _lastSourceDiagnostic.value = "Nguồn: NEWPIPE"
                     putCachedStream(videoId, data)
                     Result.success(data)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (tier1Error: Throwable) {
-                if (isLoginRequiredOrBlocked(tier1Error)) {
-                    prefetchCircuitBroken = true
-                    val t1Diag = conciseErrorTag(tier1Error)
+                if (isLoginRequiredOrBlocked(tier1Error) || excludedClients.isNotEmpty()) {
+                    if (isLoginRequiredOrBlocked(tier1Error)) {
+                        prefetchCircuitBroken = true
+                    }
+                    val t1Diag = if (excludedClients.isNotEmpty() &&
+                        tier1Error.message?.contains("SKIP_TIER1") == true
+                    ) {
+                        "403"
+                    } else {
+                        conciseErrorTag(tier1Error)
+                    }
                     Log.w(
                         PERF_TAG,
-                        "Tier-1 blocked for $videoId ($t1Diag); prefetch circuit breaker tripped"
+                        "Tier-1 blocked for $videoId ($t1Diag); running Native fallback chain"
                     )
-                    if (useAuthForIpBlockProvider()) {
-                        attemptAuthenticatedFallback(
-                            videoId = videoId,
-                            watchUrl = watchUrl,
-                            tier1Error = tier1Error,
-                            t1Diag = t1Diag,
-                            excludedClients = excludedClients
-                        )
-                    } else {
-                        Result.failure(
-                            ExtractionDiagnosticException(
-                                t1Diag = t1Diag,
-                                t2Diag = "DISABLED",
-                                cause = tier1Error
-                            )
-                        )
-                    }
+                    attemptNativeFallbackChain(
+                        videoId = videoId,
+                        watchUrl = watchUrl,
+                        tier1Error = tier1Error,
+                        t1Diag = t1Diag,
+                        excludedClients = excludedClients
+                    )
                 } else {
                     Result.failure(tier1Error)
                 }
@@ -1105,7 +1132,7 @@ class StreamRepository(
         }
     }
 
-    private suspend fun attemptAuthenticatedFallback(
+    private suspend fun attemptNativeFallbackChain(
         videoId: String,
         watchUrl: String,
         tier1Error: Throwable,
@@ -1114,167 +1141,464 @@ class StreamRepository(
     ): Result<ExtractedStreamData> {
         val cookieHeader = YouTubeAuthHelper.readYouTubeCookies()
         val sapisid = YouTubeAuthHelper.extractSapisid(cookieHeader)
-        if (cookieHeader.isNullOrBlank() || sapisid.isNullOrBlank()) {
-            return Result.failure(
-                ExtractionDiagnosticException(
-                    t1Diag = t1Diag,
-                    t2Diag = "NO_GOOGLE_COOKIE",
-                    cause = tier1Error
+        val canUseAuth = useAuthForIpBlockProvider() &&
+            !cookieHeader.isNullOrBlank() &&
+            !sapisid.isNullOrBlank()
+
+        val mobileAuth = if (canUseAuth) {
+            YouTubeAuthContext(
+                cookieHeader = cookieHeader,
+                sapisid = sapisid,
+                origin = YouTubeAuthHelper.MOBILE_YOUTUBE_URL,
+                authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
+                    sapisid,
+                    YouTubeAuthHelper.MOBILE_YOUTUBE_URL
                 )
             )
+        } else {
+            null
+        }
+        val wwwAuth = if (canUseAuth) {
+            YouTubeAuthContext(
+                cookieHeader = cookieHeader,
+                sapisid = sapisid,
+                origin = YouTubeAuthHelper.YOUTUBE_ORIGIN,
+                authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
+                    sapisid,
+                    YouTubeAuthHelper.YOUTUBE_ORIGIN
+                )
+            )
+        } else {
+            null
         }
 
-        val mobileAuth = YouTubeAuthContext(
-            cookieHeader = cookieHeader,
-            sapisid = sapisid,
-            origin = YouTubeAuthHelper.MOBILE_YOUTUBE_URL,
-            authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
-                sapisid,
-                YouTubeAuthHelper.MOBILE_YOUTUBE_URL
-            )
-        )
-        val wwwAuth = YouTubeAuthContext(
-            cookieHeader = cookieHeader,
-            sapisid = sapisid,
-            origin = YouTubeAuthHelper.YOUTUBE_ORIGIN,
-            authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
-                sapisid,
-                YouTubeAuthHelper.YOUTUBE_ORIGIN
-            )
-        )
+        val locale = Locale.getDefault()
+        val hl = locale.language.takeIf { it.isNotBlank() } ?: "vi"
+        val gl = locale.country.takeIf { it.length == 2 } ?: "VN"
 
-        val diagParts = mutableListOf<String>()
+        var vrStatus = "SKIP"
+        var tvStatus = "SKIP"
+        var mwebStatus = "SKIP"
+        var webStatus: String? = null
 
-        // Tier 2a (Primary): Chromium YouTubeWebView (TVHTML5 -> ANDROID_VR -> TVHTML5_EMB -> MWEB -> WEB)
+        // Step 2A: ANDROID_VR via direct OkHttp (no Web cookies, no Web Origin/Referer)
+        if (!excludedClients.contains("ANDROID_VR")) {
+            val (vrData, diag) = tryAndroidVrDirect(
+                videoId = videoId,
+                watchUrl = watchUrl,
+                hl = hl,
+                gl = gl,
+                visitorData = PoTokenManager.getVisitorData()
+            )
+            if (vrData != null) {
+                val label = if (vrData.preferHlsPlayback) "Nguồn: ANDROID_VR (HLS)" else "Nguồn: ANDROID_VR"
+                _lastSourceDiagnostic.value = label
+                putCachedStream(videoId, vrData)
+                Log.d(PERF_TAG, "Step 2A ANDROID_VR succeeded for $videoId ($label)")
+                return Result.success(vrData)
+            }
+            vrStatus = diag
+        }
+
+        // Step 2B: TVHTML5 via direct OkHttp with Google cookies + Origin: https://www.youtube.com
+        if (!excludedClients.contains("TVHTML5")) {
+            if (wwwAuth != null) {
+                val (tvData, diag) = tryTvHtml5Direct(
+                    videoId = videoId,
+                    watchUrl = watchUrl,
+                    hl = hl,
+                    gl = gl,
+                    wwwAuth = wwwAuth,
+                    visitorData = PoTokenManager.getVisitorData(),
+                    poToken = PoTokenManager.getPoToken(videoId)
+                )
+                if (tvData != null) {
+                    val label = if (tvData.preferHlsPlayback) "Nguồn: TVHTML5 (HLS)" else "Nguồn: TVHTML5"
+                    _lastSourceDiagnostic.value = label
+                    putCachedStream(videoId, tvData)
+                    Log.d(PERF_TAG, "Step 2B TVHTML5 succeeded for $videoId ($label)")
+                    return Result.success(tvData)
+                }
+                tvStatus = diag
+            } else {
+                tvStatus = if (useAuthForIpBlockProvider()) "NO_COOKIE" else "AUTH_OFF"
+            }
+        }
+
+        // Step 2C: MWEB / WEB inside Chromium YouTubeWebView with real BotGuard poToken & HLS preference
         val wvFetcher = webViewPlayerFetcher
         if (wvFetcher != null) {
-            val wvResult = try {
-                wvFetcher(videoId, mobileAuth, wwwAuth, excludedClients)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (t: Throwable) {
-                WebViewInnerTubeResult(ok = false, diagnostic = "wv_err:${t.javaClass.simpleName}")
+            if (!PoTokenManager.hasFreshPoToken(videoId)) {
+                runCatching {
+                    poTokenMinter?.invoke(videoId)
+                }
             }
-            if (wvResult.ok && !wvResult.playerJson.isNullOrBlank()) {
+            val activePoToken = PoTokenManager.getPoToken(videoId)
+            val activeVisitorData = PoTokenManager.getVisitorData()
+            val localExcluded = excludedClients.toMutableSet()
+
+            for (attempt in 0 until 2) {
+                if (localExcluded.contains("MWEB") && localExcluded.contains("WEB")) break
+                val wvResult = try {
+                    wvFetcher(
+                        videoId,
+                        mobileAuth,
+                        wwwAuth,
+                        canUseAuth,
+                        activePoToken,
+                        activeVisitorData,
+                        localExcluded
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (t: Throwable) {
+                    WebViewInnerTubeResult(ok = false, diagnostic = "ERR_${t.javaClass.simpleName}")
+                }
+                if (!wvResult.ok || wvResult.playerJson.isNullOrBlank()) {
+                    val concise = wvResult.diagnostic.ifBlank { "FAIL" }
+                    if (!localExcluded.contains("MWEB") && mwebStatus == "SKIP") {
+                        mwebStatus = concise
+                    } else if (webStatus == null) {
+                        webStatus = concise
+                    }
+                    break
+                }
+
+                val clientName = wvResult.clientName.ifBlank { "MWEB" }
+                val origin = wvResult.origin?.takeIf { it.isNotBlank() }
+                    ?: if (clientName == "MWEB") YouTubeAuthHelper.MOBILE_YOUTUBE_URL else YouTubeAuthHelper.YOUTUBE_ORIGIN
                 val ua = wvResult.userAgent?.takeIf { it.isNotBlank() }
                     ?: userAgentProvider()?.takeIf { it.isNotBlank() }
                     ?: FALLBACK_MOBILE_USER_AGENT
-                // Do NOT attach Web cookies when playing ANDROID_VR streams
-                val effectiveCookie = if (wvResult.clientName == "ANDROID_VR") null else cookieHeader
+                val profile = StreamAuthProfile(
+                    clientName = clientName,
+                    userAgent = ua,
+                    origin = origin,
+                    referer = "$origin/",
+                    cookieHeader = if (canUseAuth) cookieHeader else null,
+                    sendCookies = canUseAuth,
+                    disableQueryRange = true
+                )
                 val parsed = runCatching {
                     parsePlayerResponseJson(
                         videoId = videoId,
                         watchUrl = watchUrl,
                         playerJsonStr = wvResult.playerJson,
-                        userAgent = ua,
-                        cookieHeader = effectiveCookie,
-                        sourceClientName = wvResult.clientName
+                        authProfile = profile,
+                        preferHls = true,
+                        poToken = activePoToken
                     )
                 }.getOrNull()
-                if (parsed != null && (parsed.qualityOptions.isNotEmpty() || !parsed.hlsUrl.isNullOrBlank())) {
-                    putCachedStream(videoId, parsed)
-                    Log.d(PERF_TAG, "Tier-2 WebView (${wvResult.clientName}) succeeded for $videoId")
-                    return Result.success(parsed)
+
+                if (parsed == null) {
+                    if (clientName == "MWEB") mwebStatus = "NO_STREAM" else webStatus = "NO_STREAM"
+                    localExcluded.add(clientName)
+                    continue
                 }
-                diagParts.add("WV(${wvResult.clientName}):NO_NON_UMP")
-            } else {
-                diagParts.add("WV(${wvResult.diagnostic.ifBlank { "failed" }})")
+
+                val (winner, probeDiag) = selectPlayableCandidateWithProbe(parsed, profile)
+                if (winner != null) {
+                    val label = if (winner.preferHlsPlayback) {
+                        "Nguồn: $clientName (HLS)"
+                    } else {
+                        "Nguồn: $clientName"
+                    }
+                    _lastSourceDiagnostic.value = label
+                    putCachedStream(videoId, winner)
+                    Log.d(PERF_TAG, "Step 2C WebView ($label) succeeded for $videoId")
+                    return Result.success(winner)
+                }
+                if (clientName == "MWEB") mwebStatus = probeDiag else webStatus = probeDiag
+                localExcluded.add(clientName)
             }
         } else {
-            diagParts.add("WV(unattached)")
+            mwebStatus = "NO_WV"
         }
 
-        // Tier 2b (Secondary): OkHttp GET m.youtube.com/watch?v= with merged cookie + X-Goog-AuthUser: 0
-        if (!excludedClients.contains("HTML")) {
-            val mobileUa = userAgentProvider()?.takeIf { it.isNotBlank() } ?: FALLBACK_MOBILE_USER_AGENT
-            val webDiag: String = try {
-                val parsedResult = extractViaAuthenticatedMobileWeb(
-                    videoId = videoId,
-                    watchUrl = watchUrl,
-                    authContext = mobileAuth,
-                    userAgent = mobileUa
-                )
-                val data = parsedResult.first
-                if (data != null && (data.qualityOptions.isNotEmpty() || !data.hlsUrl.isNullOrBlank())) {
-                    putCachedStream(videoId, data)
-                    Log.d(PERF_TAG, "Tier-2b mobile HTML fallback succeeded for $videoId")
-                    return Result.success(data)
-                }
-                "HTML(${parsedResult.second})"
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (t: Throwable) {
-                "HTML(${t.javaClass.simpleName})"
-            }
-            diagParts.add(webDiag)
+        val parts = mutableListOf(
+            "VR=$vrStatus",
+            "TV=$tvStatus",
+            "MWEB=$mwebStatus"
+        )
+        if (!webStatus.isNullOrBlank()) {
+            parts.add("WEB=$webStatus")
         }
-
-        val combinedT2 = diagParts.joinToString("; ")
-        Log.w(PERF_TAG, "Tier-2 failed for $videoId -> T1: $t1Diag | T2: $combinedT2")
+        val t2Compact = parts.joinToString(" | ")
+        val fullSummary = "Native lỗi: T1=$t1Diag | $t2Compact"
+        _lastSourceDiagnostic.value = fullSummary
+        Log.w(PERF_TAG, "All Native tiers failed for $videoId -> $fullSummary")
         return Result.failure(
             ExtractionDiagnosticException(
                 t1Diag = t1Diag,
-                t2Diag = combinedT2,
+                t2Diag = t2Compact,
                 cause = tier1Error
             )
         )
     }
 
-    private fun extractViaAuthenticatedMobileWeb(
+    private fun tryAndroidVrDirect(
         videoId: String,
         watchUrl: String,
-        authContext: YouTubeAuthContext,
-        userAgent: String
+        hl: String,
+        gl: String,
+        visitorData: String?
     ): Pair<ExtractedStreamData?, String> {
-        if (!YOUTUBE_ID_REGEX.matches(videoId)) return null to "bad_id"
-        val locale = Locale.getDefault()
-        val hl = locale.language.takeIf { it.isNotBlank() } ?: "vi"
-        val gl = locale.country.takeIf { it.length == 2 } ?: "VN"
-        val targetUrl = "https://m.youtube.com/watch?v=$videoId&hl=$hl&gl=$gl"
+        if (!YOUTUBE_ID_REGEX.matches(videoId)) return null to "BAD_ID"
+        return try {
+            val clientJson = JSONObject().apply {
+                put("clientName", "ANDROID_VR")
+                put("clientVersion", ANDROID_VR_CLIENT_VERSION)
+                put("deviceMake", "Oculus")
+                put("deviceModel", "Quest 3")
+                put("osName", "Android")
+                put("osVersion", "12L")
+                put("androidSdkVersion", 32)
+                put("hl", hl)
+                put("gl", gl)
+                if (!visitorData.isNullOrBlank()) {
+                    put("visitorData", visitorData)
+                }
+            }
+            val payload = JSONObject().apply {
+                put("context", JSONObject().put("client", clientJson))
+                put("videoId", videoId)
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+            }
+            val reqBuilder = okhttp3.Request.Builder()
+                .url(INNERTUBE_PLAYER_URL)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .header("Content-Type", "application/json")
+                .header("User-Agent", ANDROID_VR_USER_AGENT)
+                .header("X-YouTube-Client-Name", ANDROID_VR_CLIENT_ID)
+                .header("X-YouTube-Client-Version", ANDROID_VR_CLIENT_VERSION)
+                .header("Accept-Language", "$hl-$gl,$hl;q=0.9,en;q=0.8")
+            if (!visitorData.isNullOrBlank()) {
+                reqBuilder.header("X-Goog-Visitor-Id", visitorData)
+            }
 
-        val request = okhttp3.Request.Builder()
-            .url(targetUrl)
-            .get()
-            .header("User-Agent", userAgent)
-            .header("Accept-Language", "$hl-$gl,$hl;q=0.9,en;q=0.8")
-            .header("Cookie", authContext.cookieHeader)
-            .header("Origin", authContext.origin)
-            .header("Referer", "${authContext.origin}/")
-            .header("X-Origin", authContext.origin)
-            .header("X-Goog-AuthUser", "0")
-            .header("Authorization", authContext.authorizationHeader)
-            .build()
+            val (httpCode, body) = PureTubeHttpClient.instance.newCall(reqBuilder.build()).execute().use { resp ->
+                resp.code to resp.body.string()
+            }
+            if (httpCode !in 200..299 || body.isBlank()) {
+                return null to "$httpCode"
+            }
+            val status = extractPlayabilityStatus(body)
+            if (!status.equals("OK", ignoreCase = true)) {
+                return null to status
+            }
 
-        val (httpCode, html) = PureTubeHttpClient.instance.newCall(request).execute().use { response ->
-            val body = if (response.isSuccessful) response.body.string() else ""
-            response.code to body
+            val profile = StreamAuthProfile(
+                clientName = "ANDROID_VR",
+                userAgent = ANDROID_VR_USER_AGENT,
+                origin = null,
+                referer = null,
+                cookieHeader = null,
+                sendCookies = false,
+                disableQueryRange = true
+            )
+            val parsed = parsePlayerResponseJson(
+                videoId = videoId,
+                watchUrl = watchUrl,
+                playerJsonStr = body,
+                authProfile = profile,
+                preferHls = false,
+                poToken = null
+            ) ?: return null to "NO_STREAM"
+            selectPlayableCandidateWithProbe(parsed, profile)
+        } catch (t: Throwable) {
+            null to t.javaClass.simpleName
         }
-        if (httpCode !in 200..299 || html.isBlank()) {
-            return null to "HTTP$httpCode"
+    }
+
+    private fun tryTvHtml5Direct(
+        videoId: String,
+        watchUrl: String,
+        hl: String,
+        gl: String,
+        wwwAuth: YouTubeAuthContext,
+        visitorData: String?,
+        poToken: String?
+    ): Pair<ExtractedStreamData?, String> {
+        if (!YOUTUBE_ID_REGEX.matches(videoId)) return null to "BAD_ID"
+        return try {
+            val clientJson = JSONObject().apply {
+                put("clientName", "TVHTML5")
+                put("clientVersion", TVHTML5_CLIENT_VERSION)
+                put("hl", hl)
+                put("gl", gl)
+                if (!visitorData.isNullOrBlank()) {
+                    put("visitorData", visitorData)
+                }
+            }
+            val contentPlayback = JSONObject().apply {
+                put("html5Preference", "HTML5_PREF_WANTS")
+                runCatching { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId) }
+                    .getOrNull()
+                    ?.let { put("signatureTimestamp", it) }
+            }
+            val payload = JSONObject().apply {
+                put("context", JSONObject().put("client", clientJson))
+                put("videoId", videoId)
+                put("playbackContext", JSONObject().put("contentPlaybackContext", contentPlayback))
+                if (!poToken.isNullOrBlank()) {
+                    put(
+                        "serviceIntegrityDimensions",
+                        JSONObject().put("poToken", poToken)
+                    )
+                }
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+            }
+            val reqBuilder = okhttp3.Request.Builder()
+                .url(INNERTUBE_PLAYER_URL)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .header("Content-Type", "application/json")
+                .header("User-Agent", TVHTML5_USER_AGENT)
+                .header("Origin", YouTubeAuthHelper.YOUTUBE_ORIGIN)
+                .header("Referer", "${YouTubeAuthHelper.YOUTUBE_ORIGIN}/tv")
+                .header("X-Origin", YouTubeAuthHelper.YOUTUBE_ORIGIN)
+                .header("X-YouTube-Client-Name", TVHTML5_CLIENT_ID)
+                .header("X-YouTube-Client-Version", TVHTML5_CLIENT_VERSION)
+                .header("X-Goog-AuthUser", "0")
+                .header("Cookie", wwwAuth.cookieHeader)
+                .header("Authorization", wwwAuth.authorizationHeader)
+                .header("Accept-Language", "$hl-$gl,$hl;q=0.9,en;q=0.8")
+            if (!visitorData.isNullOrBlank()) {
+                reqBuilder.header("X-Goog-Visitor-Id", visitorData)
+            }
+
+            val (httpCode, body) = PureTubeHttpClient.instance.newCall(reqBuilder.build()).execute().use { resp ->
+                resp.code to resp.body.string()
+            }
+            if (httpCode !in 200..299 || body.isBlank()) {
+                return null to "$httpCode"
+            }
+            val status = extractPlayabilityStatus(body)
+            if (!status.equals("OK", ignoreCase = true)) {
+                return null to status
+            }
+
+            val profile = StreamAuthProfile(
+                clientName = "TVHTML5",
+                userAgent = TVHTML5_USER_AGENT,
+                origin = YouTubeAuthHelper.YOUTUBE_ORIGIN,
+                referer = "${YouTubeAuthHelper.YOUTUBE_ORIGIN}/tv",
+                cookieHeader = wwwAuth.cookieHeader,
+                sendCookies = true,
+                disableQueryRange = true
+            )
+            val parsed = parsePlayerResponseJson(
+                videoId = videoId,
+                watchUrl = watchUrl,
+                playerJsonStr = body,
+                authProfile = profile,
+                preferHls = false,
+                poToken = poToken
+            ) ?: return null to "NO_STREAM"
+            selectPlayableCandidateWithProbe(parsed, profile)
+        } catch (t: Throwable) {
+            null to t.javaClass.simpleName
+        }
+    }
+
+    private fun extractPlayabilityStatus(rawJson: String): String {
+        return runCatching {
+            val ps = JSONObject(rawJson).optJSONObject("playabilityStatus")
+            ps?.optString("status").orEmpty().ifBlank { "UNKNOWN" }
+        }.getOrDefault("BAD_JSON")
+    }
+
+    /**
+     * Performs a lightweight fast probe (`Range: bytes=0-0`, `2.5s` timeout) with the exact
+     * client headers before handing any fallback candidate to Media3.
+     */
+    private fun selectPlayableCandidateWithProbe(
+        data: ExtractedStreamData,
+        profile: StreamAuthProfile
+    ): Pair<ExtractedStreamData?, String> {
+        var lastCode = "NO_STREAM"
+
+        if (data.preferHlsPlayback && !data.hlsUrl.isNullOrBlank()) {
+            val code = probeStreamUrl(data.hlsUrl, profile, isHls = true)
+            if (code in 200..299) {
+                return data.copy(preferHlsPlayback = true) to "OK"
+            }
+            lastCode = code.toString()
         }
 
-        val playerJsonStr = extractAssignedJsonObject(html, "ytInitialPlayerResponse")
-            ?: return null to "no_player_json"
-        val playerJson = JSONObject(playerJsonStr)
-        val playabilityStatus = playerJson.optJSONObject("playabilityStatus")
-        val status = playabilityStatus?.optString("status").orEmpty().ifBlank { "UNKNOWN" }
-        if (!status.equals("OK", ignoreCase = true)) {
-            val reason = playabilityStatus?.optString("reason").orEmpty().take(36)
-            return null to if (reason.isNotBlank()) "$status($reason)" else status
+        val defaultOpt = data.defaultOption
+        if (defaultOpt != null) {
+            val videoCode = probeStreamUrl(defaultOpt.videoUrl, profile, isHls = false)
+            if (videoCode in 200..299) {
+                if (!defaultOpt.isVideoOnly || defaultOpt.audioUrl.isNullOrBlank()) {
+                    return data.copy(preferHlsPlayback = false) to "OK"
+                }
+                val audioCode = probeStreamUrl(defaultOpt.audioUrl, profile, isHls = false)
+                if (audioCode in 200..299) {
+                    return data.copy(preferHlsPlayback = false) to "OK"
+                }
+                lastCode = audioCode.toString()
+            } else {
+                lastCode = videoCode.toString()
+            }
         }
 
-        val parsed = parsePlayerResponseJson(
-            videoId = videoId,
-            watchUrl = watchUrl,
-            playerJsonStr = playerJsonStr,
-            userAgent = userAgent,
-            cookieHeader = authContext.cookieHeader,
-            sourceClientName = "HTML"
-        )
-        return if (parsed != null && (parsed.qualityOptions.isNotEmpty() || !parsed.hlsUrl.isNullOrBlank())) {
-            parsed to "OK"
-        } else {
-            null to "NO_NON_UMP"
+        val muxedOpt = data.muxedFallbackOption
+        if (muxedOpt != null && muxedOpt.id != defaultOpt?.id) {
+            val muxCode = probeStreamUrl(muxedOpt.videoUrl, profile, isHls = false)
+            if (muxCode in 200..299) {
+                return data.copy(
+                    defaultOption = muxedOpt,
+                    preferHlsPlayback = false
+                ) to "OK"
+            }
+            lastCode = muxCode.toString()
+        }
+
+        if (!data.preferHlsPlayback && !data.hlsUrl.isNullOrBlank()) {
+            val hlsCode = probeStreamUrl(data.hlsUrl, profile, isHls = true)
+            if (hlsCode in 200..299) {
+                return data.copy(
+                    defaultOption = null,
+                    preferHlsPlayback = true
+                ) to "OK"
+            }
+            lastCode = hlsCode.toString()
+        }
+
+        return null to lastCode
+    }
+
+    private fun probeStreamUrl(
+        url: String,
+        profile: StreamAuthProfile,
+        isHls: Boolean
+    ): Int {
+        return try {
+            val reqBuilder = okhttp3.Request.Builder()
+                .url(url)
+                .get()
+            if (!isHls) {
+                reqBuilder.header("Range", "bytes=0-0")
+            }
+            if (!profile.userAgent.isNullOrBlank()) {
+                reqBuilder.header("User-Agent", profile.userAgent)
+            }
+            if (profile.sendCookies && !profile.cookieHeader.isNullOrBlank()) {
+                reqBuilder.header("Cookie", profile.cookieHeader)
+            }
+            if (!profile.origin.isNullOrBlank()) {
+                reqBuilder.header("Origin", profile.origin)
+            }
+            if (!profile.referer.isNullOrBlank()) {
+                reqBuilder.header("Referer", profile.referer)
+            }
+            probeClient.newCall(reqBuilder.build()).execute().use { response ->
+                response.code
+            }
+        } catch (_: Throwable) {
+            -1
         }
     }
 
@@ -1282,9 +1606,9 @@ class StreamRepository(
         videoId: String,
         watchUrl: String,
         playerJsonStr: String,
-        userAgent: String,
-        cookieHeader: String?,
-        sourceClientName: String
+        authProfile: StreamAuthProfile,
+        preferHls: Boolean,
+        poToken: String?
     ): ExtractedStreamData? {
         val playerJson = JSONObject(playerJsonStr)
         val playabilityStatus = playerJson.optJSONObject("playabilityStatus")
@@ -1314,9 +1638,9 @@ class StreamRepository(
         val thumbUrl = pickBestJsonThumbnail(videoDetails?.optJSONObject("thumbnail")?.optJSONArray("thumbnails"))
             ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
 
-        val parsedAdaptive = parseAdaptiveFormats(videoId, streamingData.optJSONArray("adaptiveFormats"))
+        val parsedAdaptive = parseAdaptiveFormats(videoId, streamingData.optJSONArray("adaptiveFormats"), poToken)
         val videoOnlyOptions = parsedAdaptive.first
-        val muxedOptions = parseMuxedFormats(videoId, streamingData.optJSONArray("formats"))
+        val muxedOptions = parseMuxedFormats(videoId, streamingData.optJSONArray("formats"), poToken)
         val muxedFallback = muxedOptions.firstOrNull()
 
         val combinedOptions = if (videoOnlyOptions.isNotEmpty()) {
@@ -1333,6 +1657,10 @@ class StreamRepository(
         }
 
         val defaultOption = selectDefaultOption(videoOnlyOptions, muxedOptions)
+        val shouldPreferHls = preferHls && !hlsUrl.isNullOrBlank()
+        if (!shouldPreferHls && defaultOption == null && hlsUrl.isNullOrBlank()) {
+            return null
+        }
 
         return ExtractedStreamData(
             videoId = videoId,
@@ -1352,16 +1680,19 @@ class StreamRepository(
             defaultOption = defaultOption,
             muxedFallbackOption = muxedFallback,
             relatedVideos = emptyList(),
-            preferredUserAgent = userAgent,
-            preferredCookieHeader = cookieHeader,
+            preferredUserAgent = authProfile.userAgent,
+            preferredCookieHeader = if (authProfile.sendCookies) authProfile.cookieHeader else null,
             fromAuthenticatedFallback = true,
-            sourceClientName = sourceClientName
+            sourceClientName = authProfile.clientName,
+            authProfile = authProfile,
+            preferHlsPlayback = shouldPreferHls
         )
     }
 
     private fun parseAdaptiveFormats(
         videoId: String,
-        adaptiveFormats: JSONArray?
+        adaptiveFormats: JSONArray?,
+        poToken: String?
     ): Pair<List<VideoQualityOption>, List<RawAudioCandidate>> {
         if (adaptiveFormats == null || adaptiveFormats.length() == 0) {
             return emptyList<VideoQualityOption>() to emptyList()
@@ -1372,7 +1703,7 @@ class StreamRepository(
 
         for (i in 0 until adaptiveFormats.length()) {
             val item = adaptiveFormats.optJSONObject(i) ?: continue
-            val resolvedUrl = resolveFormatUrl(videoId, item) ?: continue
+            val resolvedUrl = resolveFormatUrl(videoId, item, poToken) ?: continue
             val rawMime = item.optString("mimeType")
             val mimeType = rawMime.substringBefore(';').trim().lowercase()
             val codec = extractCodecFromMime(rawMime)
@@ -1462,13 +1793,14 @@ class StreamRepository(
 
     private fun parseMuxedFormats(
         videoId: String,
-        formats: JSONArray?
+        formats: JSONArray?,
+        poToken: String?
     ): List<VideoQualityOption> {
         if (formats == null || formats.length() == 0) return emptyList()
         val candidates = mutableListOf<RawVideoCandidate>()
         for (i in 0 until formats.length()) {
             val item = formats.optJSONObject(i) ?: continue
-            val resolvedUrl = resolveFormatUrl(videoId, item) ?: continue
+            val resolvedUrl = resolveFormatUrl(videoId, item, poToken) ?: continue
             val rawMime = item.optString("mimeType")
             val mimeType = rawMime.substringBefore(';').trim().lowercase()
             if (!mimeType.startsWith("video/")) continue
@@ -1543,7 +1875,11 @@ class StreamRepository(
         )
     }
 
-    private fun resolveFormatUrl(videoId: String, formatJson: JSONObject): String? {
+    private fun resolveFormatUrl(
+        videoId: String,
+        formatJson: JSONObject,
+        poToken: String?
+    ): String? {
         val directUrl = formatJson.optString("url").takeIf { it.isNotBlank() }
         val baseResolved = if (directUrl != null) {
             directUrl
@@ -1562,13 +1898,14 @@ class StreamRepository(
             "$rawUrl$sep$sigParam=${URLEncoder.encode(decodedSig, Charsets.UTF_8.name())}"
         }
 
-        val finalUrl = runCatching {
+        val deobfuscated = runCatching {
             YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(
                 videoId,
                 baseResolved
             )
         }.getOrDefault(baseResolved)
-        return finalUrl.takeIf { it.isNotBlank() && !isUmpSabrUrl(it) }
+        if (deobfuscated.isBlank() || isUmpSabrUrl(deobfuscated)) return null
+        return PoTokenManager.appendPotIfMissing(deobfuscated, poToken)
     }
 
     private fun isUmpSabrUrl(rawUrl: String): Boolean {
@@ -1609,43 +1946,6 @@ class StreamRepository(
             }
         }
         return bestUrl
-    }
-
-    /**
-     * Extracts the balanced JSON object assigned to `var <name> = {...}` or `<name> = {...}`
-     * while respecting string literals and escape sequences.
-     */
-    private fun extractAssignedJsonObject(html: String, varName: String): String? {
-        val markerIdx = html.indexOf(varName)
-        if (markerIdx < 0) return null
-        val startBrace = html.indexOf('{', startIndex = markerIdx)
-        if (startBrace < 0) return null
-
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (i in startBrace until html.length) {
-            val ch = html[i]
-            if (inString) {
-                when {
-                    escaped -> escaped = false
-                    ch == '\\' -> escaped = true
-                    ch == '"' -> inString = false
-                }
-            } else {
-                when (ch) {
-                    '"' -> inString = true
-                    '{' -> depth++
-                    '}' -> {
-                        depth--
-                        if (depth == 0) {
-                            return html.substring(startBrace, i + 1)
-                        }
-                    }
-                }
-            }
-        }
-        return null
     }
 
     private fun codecPreferenceScore(codecRaw: String?, mimeType: String, height: Int): Int {
@@ -1697,7 +1997,11 @@ class StreamRepository(
         var depth = 0
         while (cursor != null && depth < 6) {
             val msg = cursor.message.orEmpty().lowercase()
-            if (msg.contains("recaptcha") || msg.contains("http 429")) {
+            if (msg.contains("recaptcha") ||
+                msg.contains("http 429") ||
+                msg.contains("http 403") ||
+                msg.contains("status code 403")
+            ) {
                 return true
             }
             cursor = cursor.cause
@@ -1754,6 +2058,16 @@ class StreamRepository(
 
     companion object {
         private const val PERF_TAG = "PureTubePerf"
+        private const val FAST_PROBE_TIMEOUT_MS = 2_500L
+        private const val INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        private const val ANDROID_VR_CLIENT_ID = "28"
+        private const val ANDROID_VR_CLIENT_VERSION = "1.65.10"
+        private const val ANDROID_VR_USER_AGENT =
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        private const val TVHTML5_CLIENT_ID = "7"
+        private const val TVHTML5_CLIENT_VERSION = "7.20250312.16.00"
+        private const val TVHTML5_USER_AGENT = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val MAX_CACHE_ENTRIES = 15
         private const val CACHE_TTL_MS = 20L * 60L * 1_000L
         private const val AUTH_CACHE_TTL_MS = 10L * 60L * 1_000L

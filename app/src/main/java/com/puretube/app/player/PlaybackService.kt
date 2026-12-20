@@ -19,6 +19,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -308,28 +309,48 @@ class PlaybackService : MediaSessionService() {
             val audioUrl = extras?.getString(EXTRA_AUDIO_URL)
             val isHls = extras?.getBoolean(EXTRA_IS_HLS, false) == true
             val customUserAgent = extras?.getString(EXTRA_USER_AGENT)?.takeIf { it.isNotBlank() }
+            val customOrigin = extras?.getString(EXTRA_ORIGIN)?.takeIf { it.isNotBlank() }
+            val customReferer = extras?.getString(EXTRA_REFERER)?.takeIf { it.isNotBlank() }
             val customCookie = extras?.getString(EXTRA_COOKIE_HEADER)?.takeIf { it.isNotBlank() }
+            val sendCookies = extras?.getBoolean(EXTRA_SEND_COOKIES, customCookie != null) == true
             val disableQueryRange = extras?.getBoolean(EXTRA_DISABLE_QUERY_RANGE, false) == true
-            val isTier2Stream = disableQueryRange || customUserAgent != null || customCookie != null
-            val activeDataSourceFactory: HttpDataSource.Factory = if (isTier2Stream) {
-                // Use OkHttpDataSource directly (HTTP `Range: bytes=start-end` header only) so
-                // sensitive Tier-2 signed googlevideo URLs are never mutated with `&range=`.
+            val bypassChunking = isHls ||
+                disableQueryRange ||
+                sendCookies ||
+                customUserAgent != null ||
+                customOrigin != null ||
+                customReferer != null
+            val activeDataSourceFactory: HttpDataSource.Factory = if (bypassChunking) {
+                // Use OkHttpDataSource directly (HTTP `Range: bytes=start-end` header only) and
+                // match headers strictly to the client profile that issued the stream URL.
                 OkHttpDataSource.Factory(PureTubeHttpClient.instance).apply {
                     if (customUserAgent != null) {
                         setUserAgent(customUserAgent)
                     }
-                    if (customCookie != null) {
-                        setDefaultRequestProperties(
-                            mapOf(
-                                "Cookie" to customCookie,
-                                "Origin" to "https://m.youtube.com",
-                                "Referer" to "https://m.youtube.com/"
-                            )
-                        )
+                    val headers = LinkedHashMap<String, String>()
+                    if (sendCookies && customCookie != null) {
+                        headers["Cookie"] = customCookie
+                    }
+                    if (customOrigin != null) {
+                        headers["Origin"] = customOrigin
+                    }
+                    if (customReferer != null) {
+                        headers["Referer"] = customReferer
+                    }
+                    if (headers.isNotEmpty()) {
+                        setDefaultRequestProperties(headers)
                     }
                 }
             } else {
                 httpDataSourceFactory
+            }
+
+            if (isHls && !videoUrl.isNullOrBlank()) {
+                val hlsItem = MediaItem.Builder()
+                    .setUri(videoUrl)
+                    .setMimeType(MimeTypes.APPLICATION_M3U8)
+                    .build()
+                return HlsMediaSource.Factory(activeDataSourceFactory).createMediaSource(hlsItem)
             }
 
             if (!videoUrl.isNullOrBlank() && !audioUrl.isNullOrBlank()) {
@@ -353,19 +374,7 @@ class PlaybackService : MediaSessionService() {
                 )
             }
 
-            if (isHls && !videoUrl.isNullOrBlank()) {
-                val hlsItem = MediaItem.Builder()
-                    .setUri(videoUrl)
-                    .setMimeType(MimeTypes.APPLICATION_M3U8)
-                    .build()
-                return if (isTier2Stream) {
-                    DefaultMediaSourceFactory(activeDataSourceFactory).createMediaSource(hlsItem)
-                } else {
-                    delegate.createMediaSource(hlsItem)
-                }
-            }
-
-            return if (isTier2Stream) {
+            return if (bypassChunking) {
                 DefaultMediaSourceFactory(activeDataSourceFactory).createMediaSource(mediaItem)
             } else {
                 delegate.createMediaSource(mediaItem)
@@ -550,7 +559,10 @@ class PlaybackService : MediaSessionService() {
         const val EXTRA_VIDEO_MIME = "puretube_video_mime"
         const val EXTRA_AUDIO_MIME = "puretube_audio_mime"
         const val EXTRA_USER_AGENT = "puretube_user_agent"
+        const val EXTRA_ORIGIN = "puretube_origin"
+        const val EXTRA_REFERER = "puretube_referer"
         const val EXTRA_COOKIE_HEADER = "puretube_cookie_header"
+        const val EXTRA_SEND_COOKIES = "puretube_send_cookies"
         const val EXTRA_DISABLE_QUERY_RANGE = "puretube_disable_query_range"
     }
 }

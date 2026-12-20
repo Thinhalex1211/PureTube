@@ -80,7 +80,8 @@ data class PlayerUiState(
     val canFallbackToWebView: Boolean = false,
     val isLoginRequiredError: Boolean = false,
     val showGoogleSignInHint: Boolean = false,
-    val diagnosticDetail: String? = null
+    val diagnosticDetail: String? = null,
+    val streamSourceLabel: String? = null
 )
 
 enum class RepeatMode {
@@ -326,7 +327,7 @@ class PlayerManager(
             val selected = _uiState.value.selectedQuality
             val muxedFallback = data?.muxedFallbackOption
 
-            // 1. If DASH video-only fails, try muxed fallback stream once
+            // 1. If DASH video-only fails, try muxed fallback stream once; if HLS fails, try defaultOption once
             if (data != null &&
                 selected?.isVideoOnly == true &&
                 muxedFallback != null &&
@@ -338,6 +339,23 @@ class PlayerManager(
                 prepareOptionOnController(
                     data = data,
                     option = muxedFallback,
+                    useHls = false,
+                    startPositionMs = savedPosition,
+                    playWhenReady = wasPlaying,
+                    resetFirstFrame = false
+                )
+                return
+            } else if (data != null &&
+                selected == null &&
+                data.defaultOption != null &&
+                !hasAttemptedMuxedFallback
+            ) {
+                hasAttemptedMuxedFallback = true
+                val savedPosition = mediaController?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                val wasPlaying = mediaController?.playWhenReady ?: true
+                prepareOptionOnController(
+                    data = data,
+                    option = data.defaultOption,
                     useHls = false,
                     startPositionMs = savedPosition,
                     playWhenReady = wasPlaying,
@@ -359,18 +377,15 @@ class PlayerManager(
                 return
             }
 
-            // 3. On HTTP 403/410/BAD_HTTP_STATUS, invalidate cache and retry once with an alternate client
+            // 3. On HTTP 403/410/BAD_HTTP_STATUS, invalidate cache and retry once through alternate Native clients
             if (isBadHttp && !hasRetriedBadHttpAlternateClient && activeId.isNotBlank()) {
                 hasRetriedBadHttpAlternateClient = true
                 val savedPosition = mediaController?.currentPosition?.coerceAtLeast(0L) ?: 0L
                 val wasPlaying = mediaController?.playWhenReady ?: true
-                val excluded = if (!activeLoadedFromCache &&
-                    !sourceClient.isNullOrBlank() &&
-                    sourceClient != "NEWPIPE"
-                ) {
+                val excluded = if (!sourceClient.isNullOrBlank()) {
                     setOf(sourceClient)
                 } else {
-                    emptySet()
+                    setOf("NEWPIPE")
                 }
                 activeLoadedFromCache = false
                 hasRetriedExpiredCache = true
@@ -389,12 +404,15 @@ class PlayerManager(
                 return
             }
 
-            // 4. Tier 3: auto-switch straight into ad-free WebView fallback instead of sticking on error
+            // 4. Tier 3: auto-switch straight into ad-free WebView fallback only after all Native tiers fail
             val autoCallback = onAutoWebViewFallback
             if (isBadHttp && autoWebViewOnIpBlockProvider() && autoCallback != null) {
                 val targetWatchUrl = data?.watchUrl ?: _uiState.value.watchUrl
-                Log.w(PERF_TAG, "Auto-switching to ad-free WebView after $httpDiag (client=$clientTag)")
-                autoCallback(activeId, targetWatchUrl, "PLAYER: $httpDiag (client=$clientTag)")
+                val fallbackSummary = streamRepository.lastSourceDiagnostic.value
+                    .takeIf { it.startsWith("Native lỗi:") }
+                    ?: "Native lỗi: $clientTag=$httpDiag"
+                Log.w(PERF_TAG, "Auto-switching to ad-free WebView after $fallbackSummary")
+                autoCallback(activeId, targetWatchUrl, fallbackSummary)
                 return
             }
 
@@ -714,7 +732,17 @@ class PlayerManager(
                     hasAttemptedHlsFallback = false
                     val controller = awaitController() ?: return@launch
                     val option = data.defaultOption
-                    if (option != null) {
+                    if (data.preferHlsPlayback && !data.hlsUrl.isNullOrBlank()) {
+                        if (data.fromAuthenticatedFallback && data.relatedVideos.isEmpty()) {
+                            pendingRelatedVideoId = data.videoId
+                        }
+                        prepareHlsOnController(
+                            data = data,
+                            hlsUrl = data.hlsUrl,
+                            playWhenReady = playWhenReady,
+                            resetFirstFrame = false
+                        )
+                    } else if (option != null) {
                         if (data.fromAuthenticatedFallback && data.relatedVideos.isEmpty()) {
                             pendingRelatedVideoId = data.videoId
                         }
@@ -739,7 +767,8 @@ class PlayerManager(
                     }
                 }
                 is StreamExtractionState.Error -> {
-                    val combinedDiag = "$previousDiag | RETRY(${extraction.diagnosticDetail.orEmpty()})"
+                    val combinedDiag = extraction.diagnosticDetail?.takeIf { it.startsWith("Native lỗi:") }
+                        ?: "$previousDiag | RETRY(${extraction.diagnosticDetail.orEmpty()})"
                     val autoCallback = onAutoWebViewFallback
                     if (autoWebViewOnIpBlockProvider() && autoCallback != null) {
                         Log.w(PERF_TAG, "Alternate client retry failed; auto-switching to WebView ($combinedDiag)")
@@ -901,7 +930,20 @@ class PlayerManager(
                     }
 
                     val initialOption = data.defaultOption
-                    if (initialOption != null) {
+                    if (data.preferHlsPlayback && !data.hlsUrl.isNullOrBlank()) {
+                        pendingCommentsVideo = data.videoId to data.watchUrl
+                        pendingRelatedVideoId = if (data.fromAuthenticatedFallback && data.relatedVideos.isEmpty()) {
+                            data.videoId
+                        } else {
+                            null
+                        }
+                        prepareHlsOnController(
+                            data = data,
+                            hlsUrl = data.hlsUrl,
+                            playWhenReady = true,
+                            resetFirstFrame = true
+                        )
+                    } else if (initialOption != null) {
                         pendingCommentsVideo = data.videoId to data.watchUrl
                         pendingRelatedVideoId = if (data.fromAuthenticatedFallback && data.relatedVideos.isEmpty()) {
                             data.videoId
@@ -1221,6 +1263,7 @@ class PlayerManager(
             _uiState.value.durationMs
         }
 
+        val profile = data.authProfile
         val extras = Bundle().apply {
             putString(PlaybackService.EXTRA_VIDEO_URL, option.videoUrl)
             if (!option.audioUrl.isNullOrBlank()) {
@@ -1229,16 +1272,28 @@ class PlayerManager(
             putBoolean(PlaybackService.EXTRA_IS_HLS, useHls)
             option.videoMimeType?.let { putString(PlaybackService.EXTRA_VIDEO_MIME, it) }
             option.audioMimeType?.let { putString(PlaybackService.EXTRA_AUDIO_MIME, it) }
-            data.preferredUserAgent?.takeIf { it.isNotBlank() }?.let {
+            val ua = profile?.userAgent ?: data.preferredUserAgent
+            ua?.takeIf { it.isNotBlank() }?.let {
                 putString(PlaybackService.EXTRA_USER_AGENT, it)
             }
-            data.preferredCookieHeader?.takeIf { it.isNotBlank() }?.let {
+            profile?.origin?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_ORIGIN, it)
+            }
+            profile?.referer?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_REFERER, it)
+            }
+            val sendCookies = profile?.sendCookies ?: (data.preferredCookieHeader != null)
+            putBoolean(PlaybackService.EXTRA_SEND_COOKIES, sendCookies)
+            val cookie = if (sendCookies) (profile?.cookieHeader ?: data.preferredCookieHeader) else null
+            cookie?.takeIf { it.isNotBlank() }?.let {
                 putString(PlaybackService.EXTRA_COOKIE_HEADER, it)
             }
-            if (data.fromAuthenticatedFallback) {
+            val disableRange = profile?.disableQueryRange ?: data.fromAuthenticatedFallback
+            if (disableRange) {
                 putBoolean(PlaybackService.EXTRA_DISABLE_QUERY_RANGE, true)
             }
         }
+        val sourceLabel = data.sourceClientName?.takeIf { it.isNotBlank() }?.let { "Nguồn: $it" }
 
         val mediaItem = buildMediaItem(
             videoId = data.videoId,
@@ -1275,7 +1330,8 @@ class PlayerManager(
                 selectedQuality = option,
                 relatedVideos = data.relatedVideos,
                 errorMessage = null,
-                canFallbackToWebView = data.watchUrl.isNotBlank()
+                canFallbackToWebView = data.watchUrl.isNotBlank(),
+                streamSourceLabel = sourceLabel
             )
         }
 
@@ -1298,19 +1354,29 @@ class PlayerManager(
         val controller = mediaController ?: return
         val savedSpeed = _uiState.value.playbackSpeed
 
+        val profile = data.authProfile
         val extras = Bundle().apply {
             putString(PlaybackService.EXTRA_VIDEO_URL, hlsUrl)
             putBoolean(PlaybackService.EXTRA_IS_HLS, true)
-            data.preferredUserAgent?.takeIf { it.isNotBlank() }?.let {
+            val ua = profile?.userAgent ?: data.preferredUserAgent
+            ua?.takeIf { it.isNotBlank() }?.let {
                 putString(PlaybackService.EXTRA_USER_AGENT, it)
             }
-            data.preferredCookieHeader?.takeIf { it.isNotBlank() }?.let {
+            profile?.origin?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_ORIGIN, it)
+            }
+            profile?.referer?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_REFERER, it)
+            }
+            val sendCookies = profile?.sendCookies ?: (data.preferredCookieHeader != null)
+            putBoolean(PlaybackService.EXTRA_SEND_COOKIES, sendCookies)
+            val cookie = if (sendCookies) (profile?.cookieHeader ?: data.preferredCookieHeader) else null
+            cookie?.takeIf { it.isNotBlank() }?.let {
                 putString(PlaybackService.EXTRA_COOKIE_HEADER, it)
             }
-            if (data.fromAuthenticatedFallback) {
-                putBoolean(PlaybackService.EXTRA_DISABLE_QUERY_RANGE, true)
-            }
+            putBoolean(PlaybackService.EXTRA_DISABLE_QUERY_RANGE, true)
         }
+        val sourceLabel = data.sourceClientName?.takeIf { it.isNotBlank() }?.let { "Nguồn: $it (HLS)" }
 
         val mediaItem = buildMediaItem(
             videoId = data.videoId,
@@ -1342,7 +1408,8 @@ class PlayerManager(
                 selectedQuality = null,
                 relatedVideos = data.relatedVideos,
                 errorMessage = null,
-                canFallbackToWebView = data.watchUrl.isNotBlank()
+                canFallbackToWebView = data.watchUrl.isNotBlank(),
+                streamSourceLabel = sourceLabel
             )
         }
 

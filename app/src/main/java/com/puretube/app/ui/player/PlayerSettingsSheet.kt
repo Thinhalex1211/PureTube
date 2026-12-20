@@ -80,6 +80,7 @@ fun PlayerSettingsSheet(
     currentSpeed: Float,
     currentQualityLabel: String,
     currentSpeedLabel: String,
+    streamSourceLabel: String? = null,
     onSelectQuality: (VideoQualityOption) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onToggleAutoplay: (Boolean) -> Unit,
@@ -171,6 +172,19 @@ fun PlayerSettingsSheet(
                             checked = isAutoplayEnabled,
                             onCheckedChange = onToggleAutoplay
                         )
+
+                        if (!streamSourceLabel.isNullOrBlank()) {
+                            Text(
+                                text = streamSourceLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PlayerSettingsMutedText.copy(alpha = 0.72f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .align(Alignment.CenterHorizontally)
+                                    .padding(top = 4.dp)
+                            )
+                        }
                     }
                 }
 

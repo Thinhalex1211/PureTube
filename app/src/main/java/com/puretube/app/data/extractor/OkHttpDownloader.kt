@@ -61,9 +61,23 @@ data class YouTubeAuthContext(
 data class WebViewInnerTubeResult(
     val ok: Boolean,
     val clientName: String = "",
+    val origin: String? = null,
     val playerJson: String? = null,
     val diagnostic: String = "",
     val userAgent: String? = null
+)
+
+/**
+ * HTTP header profile matched strictly to the InnerTube client that issued a stream URL.
+ */
+data class StreamAuthProfile(
+    val clientName: String,
+    val userAgent: String? = null,
+    val origin: String? = null,
+    val referer: String? = null,
+    val cookieHeader: String? = null,
+    val sendCookies: Boolean = false,
+    val disableQueryRange: Boolean = false
 )
 
 /**

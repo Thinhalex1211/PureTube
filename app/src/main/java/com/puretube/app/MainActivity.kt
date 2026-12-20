@@ -101,8 +101,8 @@ class MainActivity : ComponentActivity() {
             commentsRepository = app.commentsRepository,
             initialAutoplayEnabled = preferences.autoplayEnabled.value,
             autoWebViewOnIpBlockProvider = { preferences.autoWebViewOnIpBlock.value },
-            onAutoWebViewFallback = { videoId, watchUrl, _ ->
-                switchToAutoIpBlockWebView(videoId, watchUrl)
+            onAutoWebViewFallback = { videoId, watchUrl, diagnostic ->
+                switchToAutoIpBlockWebView(videoId, watchUrl, diagnostic)
             }
         )
         playerManager.connect()
@@ -508,14 +508,23 @@ class MainActivity : ComponentActivity() {
         updateSystemBarsVisibility(immersive = false)
     }
 
-    private fun switchToAutoIpBlockWebView(videoId: String, watchUrl: String) {
+    private fun switchToAutoIpBlockWebView(
+        videoId: String,
+        watchUrl: String,
+        diagnostic: String? = null
+    ) {
         closePlayerJob?.cancel()
         isClosingPlayer.value = false
         playerManager.stopPlayback()
         playerMode.value = PlayerDisplayMode.HIDDEN
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         updateSystemBarsVisibility(immersive = false)
-        webViewController.loadFallbackVideo(videoId, watchUrl, isAutoIpBlock = true)
+        webViewController.loadFallbackVideo(
+            videoId = videoId,
+            watchUrl = watchUrl,
+            isAutoIpBlock = true,
+            diagnostic = diagnostic
+        )
     }
 
     private fun switchToWebViewFallback(watchUrl: String) {

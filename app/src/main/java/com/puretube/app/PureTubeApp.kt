@@ -4,6 +4,7 @@ import android.app.Application
 import com.puretube.app.data.adblock.PureTubePreferences
 import com.puretube.app.data.extractor.CommentsRepository
 import com.puretube.app.data.extractor.OkHttpDownloader
+import com.puretube.app.data.extractor.PoTokenManager
 import com.puretube.app.data.extractor.PureTubeHttpClient
 import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.data.playlist.PlaylistRepository
@@ -11,6 +12,7 @@ import com.puretube.app.data.updater.AppUpdateChecker
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.services.youtube.extractors.YoutubeStreamExtractor
 import java.util.Locale
 
 /**
@@ -25,7 +27,10 @@ class PureTubeApp : Application() {
         StreamRepository(
             downloader = okHttpDownloader,
             useAuthForIpBlockProvider = { preferences.useAuthForIpBlock.value },
-            userAgentProvider = { webViewUserAgent }
+            userAgentProvider = { webViewUserAgent },
+            poTokenMinter = { videoId ->
+                PoTokenManager.mintPoTokenIfNeeded(applicationContext, videoId)
+            }
         )
     }
     val commentsRepository: CommentsRepository by lazy { CommentsRepository() }
@@ -48,6 +53,8 @@ class PureTubeApp : Application() {
             localization,
             ContentCountry(countryCode)
         )
+        // Register read-only RAM PoTokenProvider for forward compatibility with NewPipeExtractor.
+        YoutubeStreamExtractor.setPoTokenProvider(PoTokenManager.createNewPipePoTokenProvider())
     }
 
     companion object {

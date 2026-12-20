@@ -456,6 +456,7 @@ fun NativePlayerScreen(
             currentSpeed = uiState.playbackSpeed,
             currentQualityLabel = qualityChipText(uiState.selectedQuality, uiState.isLiveStream),
             currentSpeedLabel = formatPlaybackSpeed(uiState.playbackSpeed),
+            streamSourceLabel = uiState.streamSourceLabel,
             onSelectQuality = playerManager::selectQuality,
             onSelectSpeed = playerManager::setSpeed,
             onToggleAutoplay = { enabled ->
