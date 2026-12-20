@@ -30,6 +30,7 @@ import com.puretube.app.data.extractor.RelatedVideoItem
 import com.puretube.app.data.extractor.StreamExtractionState
 import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.data.extractor.VideoQualityOption
+import com.puretube.app.data.extractor.YouTubeAuthHelper
 import com.puretube.app.data.playlist.PlaylistVideoItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -76,7 +77,9 @@ data class PlayerUiState(
     val selectedQuality: VideoQualityOption? = null,
     val relatedVideos: List<RelatedVideoItem> = emptyList(),
     val errorMessage: String? = null,
-    val canFallbackToWebView: Boolean = false
+    val canFallbackToWebView: Boolean = false,
+    val isLoginRequiredError: Boolean = false,
+    val showGoogleSignInHint: Boolean = false
 )
 
 enum class RepeatMode {
@@ -680,13 +683,16 @@ class PlayerManager(
                     }
                 }
                 is StreamExtractionState.Error -> {
+                    val showSignIn = extraction.isLoginRequired && !YouTubeAuthHelper.isGoogleLoggedIn()
                     _uiState.update {
                         it.copy(
                             isLoadingStreams = false,
                             isBuffering = false,
                             isPlaying = false,
                             errorMessage = extraction.message,
-                            canFallbackToWebView = extraction.watchUrl.isNotBlank()
+                            canFallbackToWebView = extraction.watchUrl.isNotBlank(),
+                            isLoginRequiredError = extraction.isLoginRequired,
+                            showGoogleSignInHint = showSignIn
                         )
                     }
                 }
@@ -792,7 +798,9 @@ class PlayerManager(
                     selectedQuality = null,
                     relatedVideos = emptyList(),
                     errorMessage = null,
-                    canFallbackToWebView = true
+                    canFallbackToWebView = true,
+                    isLoginRequiredError = false,
+                    showGoogleSignInHint = false
                 )
             }
 
@@ -862,6 +870,7 @@ class PlayerManager(
                 is StreamExtractionState.Error -> {
                     isTransitioningQueueTrack = false
                     syncQueueCapabilities()
+                    val showSignIn = extraction.isLoginRequired && !YouTubeAuthHelper.isGoogleLoggedIn()
                     _uiState.update {
                         it.copy(
                             videoId = extraction.videoId,
@@ -870,7 +879,9 @@ class PlayerManager(
                             isLoadingStreams = false,
                             isBuffering = false,
                             errorMessage = extraction.message,
-                            canFallbackToWebView = extraction.watchUrl.isNotBlank()
+                            canFallbackToWebView = extraction.watchUrl.isNotBlank(),
+                            isLoginRequiredError = extraction.isLoginRequired,
+                            showGoogleSignInHint = showSignIn
                         )
                     }
                 }
@@ -1120,6 +1131,9 @@ class PlayerManager(
             putBoolean(PlaybackService.EXTRA_IS_HLS, useHls)
             option.videoMimeType?.let { putString(PlaybackService.EXTRA_VIDEO_MIME, it) }
             option.audioMimeType?.let { putString(PlaybackService.EXTRA_AUDIO_MIME, it) }
+            data.preferredUserAgent?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_USER_AGENT, it)
+            }
         }
 
         val mediaItem = buildMediaItem(
@@ -1183,6 +1197,9 @@ class PlayerManager(
         val extras = Bundle().apply {
             putString(PlaybackService.EXTRA_VIDEO_URL, hlsUrl)
             putBoolean(PlaybackService.EXTRA_IS_HLS, true)
+            data.preferredUserAgent?.takeIf { it.isNotBlank() }?.let {
+                putString(PlaybackService.EXTRA_USER_AGENT, it)
+            }
         }
 
         val mediaItem = buildMediaItem(
@@ -1346,11 +1363,14 @@ class PlayerManager(
     }
 
     /**
-     * Schedules a single zero-polling timer to prefetch the next queue/autoplay track
-     * ~25 seconds before the current video finishes (scaled by playback speed).
+     * Schedules a single zero-polling timer to prefetch at most 1 upcoming track ONLY while
+     * playing an active Playlist queue. Disabled for standalone videos and halted immediately
+     * if [StreamRepository.isPrefetchCircuitBroken] trips after `LOGIN_REQUIRED` / HTTP `429`.
      */
     private fun schedulePrefetchTimer() {
         prefetchJob?.cancel()
+        if (streamRepository.isPrefetchCircuitBroken()) return
+        if (!_queueState.value.isActive) return
         val controller = mediaController ?: return
         if (!controller.isPlaying || _uiState.value.isLiveStream) return
         val nextCandidate = resolveNextAutoplayCandidate() ?: return
@@ -1367,7 +1387,10 @@ class PlayerManager(
             if (wallDelayMs > 0L) {
                 delay(wallDelayMs)
             }
-            Log.d(PERF_TAG, "Prefetching next videoId=${nextCandidate.videoId}")
+            if (streamRepository.isPrefetchCircuitBroken() || !_queueState.value.isActive) {
+                return@launch
+            }
+            Log.d(PERF_TAG, "Prefetching next playlist videoId=${nextCandidate.videoId}")
             streamRepository.prefetch(nextCandidate.videoId)
         }
     }

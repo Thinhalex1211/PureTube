@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import org.schabi.newpipe.extractor.Image
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.Page
@@ -26,6 +28,7 @@ import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.exceptions.ExtractionException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
+import org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
@@ -37,6 +40,7 @@ import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.IOException
 import java.net.URI
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
@@ -67,7 +71,8 @@ data class StreamLoadOutcome(
 
 private data class CachedStreamEntry(
     val data: ExtractedStreamData,
-    val cachedAtMs: Long
+    val cachedAtMs: Long,
+    val ttlMs: Long
 )
 
 /**
@@ -124,7 +129,9 @@ data class ExtractedStreamData(
     val qualityOptions: List<VideoQualityOption>,
     val defaultOption: VideoQualityOption?,
     val muxedFallbackOption: VideoQualityOption?,
-    val relatedVideos: List<RelatedVideoItem>
+    val relatedVideos: List<RelatedVideoItem>,
+    val preferredUserAgent: String? = null,
+    val fromAuthenticatedFallback: Boolean = false
 )
 
 /**
@@ -139,6 +146,7 @@ sealed interface StreamExtractionState {
         val watchUrl: String,
         val message: String,
         val isCaptchaOrBlocked: Boolean = false,
+        val isLoginRequired: Boolean = false,
         val cause: Throwable? = null
     ) : StreamExtractionState
 }
@@ -146,12 +154,18 @@ sealed interface StreamExtractionState {
 /**
  * Extracts clean video and audio streams from YouTube using NewPipeExtractor on [Dispatchers.IO].
  *
- * Prioritizes hardware-friendly H.264/AVC (`<= 1080p`) and VP9 (`1440p/4K`) `videoOnlyStreams`
- * paired with the best original-track `audioStream`, while keeping muxed `videoStreams` as fallback.
+ * Uses a 2-tier strategy:
+ * - Tier 1: standard anonymous extraction via [StreamInfo.getInfo].
+ * - Tier 2: when YouTube returns `LOGIN_REQUIRED` / bot block and a Google session exists in
+ *   WebView `CookieManager` (and the setting is enabled), retries once with host-scoped
+ *   `Cookie` + `SAPISIDHASH` and falls back to parsing `m.youtube.com` `ytInitialPlayerResponse`.
  */
 class StreamRepository(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val nowMsProvider: () -> Long = { System.nanoTime() / 1_000_000L }
+    private val nowMsProvider: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val downloader: OkHttpDownloader? = null,
+    private val useAuthForIpBlockProvider: () -> Boolean = { true },
+    private val userAgentProvider: () -> String? = { null }
 ) {
     private val repoScope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val _extractionState = MutableStateFlow<StreamExtractionState>(StreamExtractionState.Idle)
@@ -159,6 +173,11 @@ class StreamRepository(
 
     private val latestRequestToken = AtomicLong(0L)
     private val hasHardwareAv1Decoder: Boolean by lazy { detectHardwareAv1Support() }
+
+    @Volatile
+    private var prefetchCircuitBroken: Boolean = false
+
+    fun isPrefetchCircuitBroken(): Boolean = prefetchCircuitBroken
 
     private val cacheLock = Any()
     private val streamCache = object : LinkedHashMap<String, CachedStreamEntry>(
@@ -205,11 +224,13 @@ class StreamRepository(
         val nextState = result.fold(
             onSuccess = { StreamExtractionState.Success(it) },
             onFailure = { error ->
+                val loginRequired = isLoginRequiredError(error)
                 StreamExtractionState.Error(
                     videoId = videoId,
                     watchUrl = watchUrl,
                     message = mapErrorMessage(error),
-                    isCaptchaOrBlocked = error is ReCaptchaException,
+                    isCaptchaOrBlocked = error is ReCaptchaException || loginRequired,
+                    isLoginRequired = loginRequired,
                     cause = error
                 )
             }
@@ -247,6 +268,7 @@ class StreamRepository(
      * or currently being extracted. Failures are ignored silently.
      */
     fun prefetch(videoIdOrUrl: String) {
+        if (prefetchCircuitBroken) return
         val parsedId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
         if (parsedId.isBlank()) return
         if (getCachedStream(parsedId) != null) return
@@ -279,7 +301,7 @@ class StreamRepository(
         val nowMs = nowMsProvider()
         synchronized(cacheLock) {
             val entry = streamCache[videoId] ?: return null
-            if (nowMs - entry.cachedAtMs > CACHE_TTL_MS) {
+            if (nowMs - entry.cachedAtMs > entry.ttlMs) {
                 streamCache.remove(videoId)
                 return null
             }
@@ -289,8 +311,9 @@ class StreamRepository(
 
     private fun putCachedStream(videoId: String, data: ExtractedStreamData) {
         val nowMs = nowMsProvider()
+        val ttlMs = if (data.fromAuthenticatedFallback) AUTH_CACHE_TTL_MS else CACHE_TTL_MS
         synchronized(cacheLock) {
-            val entry = CachedStreamEntry(data = data, cachedAtMs = nowMs)
+            val entry = CachedStreamEntry(data = data, cachedAtMs = nowMs, ttlMs = ttlMs)
             if (videoId.isNotBlank()) {
                 streamCache[videoId] = entry
             }
@@ -329,8 +352,25 @@ class StreamRepository(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (t: Throwable) {
-                Result.failure(t)
+            } catch (tier1Error: Throwable) {
+                if (isLoginRequiredOrBlocked(tier1Error)) {
+                    prefetchCircuitBroken = true
+                    Log.w(
+                        PERF_TAG,
+                        "Tier-1 blocked for $videoId (${tier1Error.javaClass.simpleName}); prefetch circuit breaker tripped"
+                    )
+                    if (useAuthForIpBlockProvider()) {
+                        attemptAuthenticatedFallback(
+                            videoId = videoId,
+                            watchUrl = watchUrl,
+                            tier1Error = tier1Error
+                        )
+                    } else {
+                        Result.failure(tier1Error)
+                    }
+                } else {
+                    Result.failure(tier1Error)
+                }
             }
         }
         val previous = if (forceRefresh) {
@@ -828,13 +868,544 @@ class StreamRepository(
         }
     }
 
-    private fun mapErrorMessage(error: Throwable): String = when (error) {
-        is ReCaptchaException ->
+    private fun attemptAuthenticatedFallback(
+        videoId: String,
+        watchUrl: String,
+        tier1Error: Throwable
+    ): Result<ExtractedStreamData> {
+        val authContext = YouTubeAuthHelper.createAuthContext(YouTubeAuthHelper.YOUTUBE_ORIGIN)
+            ?: return Result.failure(tier1Error)
+
+        // Tier 2a: retry NewPipeExtractor once with ThreadLocal host-scoped Cookie + SAPISIDHASH
+        if (downloader != null) {
+            val tier2a = try {
+                downloader.withAuthContext(authContext) {
+                    val info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
+                    val data = buildExtractedStreamData(
+                        fallbackVideoId = videoId,
+                        watchUrl = watchUrl,
+                        info = info
+                    ).copy(fromAuthenticatedFallback = true)
+                    if (data.qualityOptions.isNotEmpty() || !data.hlsUrl.isNullOrBlank()) {
+                        data
+                    } else {
+                        null
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                Log.w(PERF_TAG, "Tier-2a NewPipe auth failed for $videoId (${t.javaClass.simpleName})")
+                null
+            }
+            if (tier2a != null) {
+                putCachedStream(videoId, tier2a)
+                Log.d(PERF_TAG, "Tier-2a authenticated NewPipe succeeded for $videoId")
+                return Result.success(tier2a)
+            }
+        }
+
+        // Tier 2b: NewPipe v0.27+ uses VISIONOS client which ignores Web cookies; fetch m.youtube.com
+        // watch page with the signed-in cookie and parse ytInitialPlayerResponse directly.
+        val mobileUa = userAgentProvider()?.takeIf { it.isNotBlank() } ?: FALLBACK_MOBILE_USER_AGENT
+        val mobileAuth = authContext.copy(
+            origin = YouTubeAuthHelper.MOBILE_YOUTUBE_URL,
+            authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
+                authContext.sapisid,
+                YouTubeAuthHelper.MOBILE_YOUTUBE_URL
+            )
+        )
+        return try {
+            val parsed = extractViaAuthenticatedMobileWeb(
+                videoId = videoId,
+                watchUrl = watchUrl,
+                authContext = mobileAuth,
+                userAgent = mobileUa
+            )
+            if (parsed != null && (parsed.qualityOptions.isNotEmpty() || !parsed.hlsUrl.isNullOrBlank())) {
+                putCachedStream(videoId, parsed)
+                Log.d(PERF_TAG, "Tier-2b authenticated mobile watch fallback succeeded for $videoId")
+                Result.success(parsed)
+            } else {
+                Result.failure(tier1Error)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Throwable) {
+            Log.w(PERF_TAG, "Tier-2b authenticated mobile fallback failed for $videoId (${t.javaClass.simpleName})")
+            Result.failure(tier1Error)
+        }
+    }
+
+    private fun extractViaAuthenticatedMobileWeb(
+        videoId: String,
+        watchUrl: String,
+        authContext: YouTubeAuthContext,
+        userAgent: String
+    ): ExtractedStreamData? {
+        if (!YOUTUBE_ID_REGEX.matches(videoId)) return null
+        val locale = Locale.getDefault()
+        val hl = locale.language.takeIf { it.isNotBlank() } ?: "vi"
+        val gl = locale.country.takeIf { it.length == 2 } ?: "VN"
+        val targetUrl = "https://m.youtube.com/watch?v=$videoId&hl=$hl&gl=$gl"
+
+        val request = okhttp3.Request.Builder()
+            .url(targetUrl)
+            .get()
+            .header("User-Agent", userAgent)
+            .header("Accept-Language", "$hl-$gl,$hl;q=0.9,en;q=0.8")
+            .header("Cookie", authContext.cookieHeader)
+            .header("Origin", authContext.origin)
+            .header("Referer", "${authContext.origin}/")
+            .header("X-Origin", authContext.origin)
+            .header("Authorization", authContext.authorizationHeader)
+            .build()
+
+        val html = PureTubeHttpClient.instance.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            response.body.string()
+        }
+
+        val playerJsonStr = extractAssignedJsonObject(html, "ytInitialPlayerResponse") ?: return null
+        val playerJson = JSONObject(playerJsonStr)
+        val playabilityStatus = playerJson.optJSONObject("playabilityStatus")
+        val status = playabilityStatus?.optString("status").orEmpty()
+        if (!status.equals("OK", ignoreCase = true)) {
+            return null
+        }
+
+        val streamingData = playerJson.optJSONObject("streamingData") ?: return null
+        val hlsUrl = streamingData.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
+
+        val videoDetails = playerJson.optJSONObject("videoDetails")
+        val microformat = playerJson.optJSONObject("microformat")
+            ?.optJSONObject("playerMicroformatRenderer")
+
+        val title = videoDetails?.optString("title").orEmpty().ifBlank { "Video YouTube" }
+        val uploaderName = videoDetails?.optString("author").orEmpty()
+        val durationSeconds = videoDetails?.optString("lengthSeconds")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val viewCount = videoDetails?.optString("viewCount")?.toLongOrNull() ?: -1L
+        val description = videoDetails?.optString("shortDescription").orEmpty()
+        val isLive = videoDetails?.optBoolean("isLiveContent", false) == true && durationSeconds == 0L
+        val rawDate = microformat?.optString("publishDate").orEmpty()
+        val formattedDate = rawDate.takeIf { it.isNotBlank() }?.let {
+            runCatching { LocalDate.parse(it).format(VI_DATE_FORMATTER) }.getOrDefault(it)
+        }.orEmpty()
+        val thumbUrl = pickBestJsonThumbnail(videoDetails?.optJSONObject("thumbnail")?.optJSONArray("thumbnails"))
+            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+        val parsedAdaptive = parseAdaptiveFormats(videoId, streamingData.optJSONArray("adaptiveFormats"))
+        val videoOnlyOptions = parsedAdaptive.first
+        val muxedOptions = parseMuxedFormats(videoId, streamingData.optJSONArray("formats"))
+        val muxedFallback = muxedOptions.firstOrNull()
+
+        val combinedOptions = if (videoOnlyOptions.isNotEmpty()) {
+            val existingHeights = videoOnlyOptions.map { it.height }.toSet()
+            val extraMuxed = muxedOptions.filter { it.height !in existingHeights }
+            (videoOnlyOptions + extraMuxed).sortedWith(
+                compareByDescending<VideoQualityOption> { it.height }
+                    .thenByDescending { it.fps }
+                    .thenByDescending { it.isVideoOnly }
+                    .thenByDescending { it.bitrate }
+            )
+        } else {
+            muxedOptions
+        }
+
+        val defaultOption = selectDefaultOption(videoOnlyOptions, muxedOptions)
+
+        return ExtractedStreamData(
+            videoId = videoId,
+            watchUrl = watchUrl.ifBlank { "https://www.youtube.com/watch?v=$videoId" },
+            title = title,
+            uploaderName = uploaderName,
+            uploaderAvatarUrl = null,
+            uploaderSubscriberCount = -1L,
+            thumbnailUrl = thumbUrl,
+            viewCount = viewCount,
+            uploadDateText = formattedDate,
+            description = description,
+            durationSeconds = durationSeconds,
+            isLiveStream = isLive,
+            hlsUrl = hlsUrl,
+            qualityOptions = combinedOptions,
+            defaultOption = defaultOption,
+            muxedFallbackOption = muxedFallback,
+            relatedVideos = emptyList(),
+            preferredUserAgent = userAgent,
+            fromAuthenticatedFallback = true
+        )
+    }
+
+    private fun parseAdaptiveFormats(
+        videoId: String,
+        adaptiveFormats: JSONArray?
+    ): Pair<List<VideoQualityOption>, List<RawAudioCandidate>> {
+        if (adaptiveFormats == null || adaptiveFormats.length() == 0) {
+            return emptyList<VideoQualityOption>() to emptyList()
+        }
+
+        val videoCandidates = mutableListOf<RawVideoCandidate>()
+        val audioCandidates = mutableListOf<RawAudioCandidate>()
+
+        for (i in 0 until adaptiveFormats.length()) {
+            val item = adaptiveFormats.optJSONObject(i) ?: continue
+            val resolvedUrl = resolveFormatUrl(videoId, item) ?: continue
+            val rawMime = item.optString("mimeType")
+            val mimeType = rawMime.substringBefore(';').trim().lowercase()
+            val codec = extractCodecFromMime(rawMime)
+            val bitrate = item.optInt("bitrate", 0).coerceAtLeast(0)
+            val avgBitrate = item.optInt("averageBitrate", bitrate).coerceAtLeast(0)
+            val itag = item.optInt("itag", -1)
+
+            if (mimeType.startsWith("video/")) {
+                val height = item.optInt("height", 0).takeIf { it > 0 }
+                    ?: RESOLUTION_DIGITS_REGEX.find(item.optString("qualityLabel"))
+                        ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                if (height <= 0) continue
+                val fps = item.optInt("fps", 30).coerceAtLeast(1)
+                val qualityLabel = item.optString("qualityLabel").ifBlank { "${height}p" }
+                val indexRange = item.optJSONObject("indexRange")
+                val indexStart = indexRange?.optString("start")?.toIntOrNull() ?: -1
+                val indexEnd = indexRange?.optString("end")?.toIntOrNull() ?: -1
+                videoCandidates.add(
+                    RawVideoCandidate(
+                        itag = itag,
+                        height = height,
+                        fps = fps,
+                        bitrate = bitrate,
+                        resolution = qualityLabel,
+                        codec = codec,
+                        mimeType = mimeType,
+                        url = resolvedUrl,
+                        hasUpfrontIndex = indexEnd > 0 && indexStart in 0..UPFRONT_INDEX_MAX_OFFSET
+                    )
+                )
+            } else if (mimeType.startsWith("audio/")) {
+                val audioTrack = item.optJSONObject("audioTrack")
+                val isDefault = audioTrack?.optBoolean("audioIsDefault", false) == true
+                val isOriginal = audioTrack == null || isDefault
+                audioCandidates.add(
+                    RawAudioCandidate(
+                        bitrate = bitrate,
+                        averageBitrate = avgBitrate,
+                        mimeType = mimeType,
+                        url = resolvedUrl,
+                        isOriginal = isOriginal
+                    )
+                )
+            }
+        }
+
+        if (videoCandidates.isEmpty() || audioCandidates.isEmpty()) {
+            return emptyList<VideoQualityOption>() to audioCandidates
+        }
+
+        val options = videoCandidates
+            .groupBy { it.height to it.fps }
+            .mapNotNull { (key, candidates) ->
+                val (height, fps) = key
+                val chosenVideo = candidates.maxWithOrNull(
+                    compareBy<RawVideoCandidate> { codecPreferenceScore(it.codec, it.mimeType, height) }
+                        .thenBy { if (it.hasUpfrontIndex) 1 else 0 }
+                        .thenBy { it.bitrate }
+                ) ?: return@mapNotNull null
+
+                val pairedAudio = pickBestAudioCandidate(chosenVideo.mimeType, audioCandidates)
+                    ?: return@mapNotNull null
+
+                VideoQualityOption(
+                    id = "vo_auth_${height}_${fps}_${chosenVideo.itag}",
+                    label = formatQualityLabel(height, fps, chosenVideo.resolution, isVideoOnly = true),
+                    resolution = chosenVideo.resolution,
+                    height = height,
+                    fps = fps,
+                    bitrate = chosenVideo.bitrate,
+                    codec = chosenVideo.codec,
+                    videoUrl = chosenVideo.url,
+                    audioUrl = pairedAudio.url,
+                    isVideoOnly = true,
+                    videoMimeType = chosenVideo.mimeType,
+                    audioMimeType = pairedAudio.mimeType
+                )
+            }
+            .sortedWith(
+                compareByDescending<VideoQualityOption> { it.height }
+                    .thenByDescending { it.fps }
+                    .thenByDescending { it.bitrate }
+            )
+
+        return options to audioCandidates
+    }
+
+    private fun parseMuxedFormats(
+        videoId: String,
+        formats: JSONArray?
+    ): List<VideoQualityOption> {
+        if (formats == null || formats.length() == 0) return emptyList()
+        val candidates = mutableListOf<RawVideoCandidate>()
+        for (i in 0 until formats.length()) {
+            val item = formats.optJSONObject(i) ?: continue
+            val resolvedUrl = resolveFormatUrl(videoId, item) ?: continue
+            val rawMime = item.optString("mimeType")
+            val mimeType = rawMime.substringBefore(';').trim().lowercase()
+            if (!mimeType.startsWith("video/")) continue
+            val codec = extractCodecFromMime(rawMime)
+            val height = item.optInt("height", 0).takeIf { it > 0 }
+                ?: RESOLUTION_DIGITS_REGEX.find(item.optString("qualityLabel"))
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val fps = item.optInt("fps", 30).coerceAtLeast(1)
+            val qualityLabel = item.optString("qualityLabel").ifBlank {
+                if (height > 0) "${height}p" else "Mặc định"
+            }
+            candidates.add(
+                RawVideoCandidate(
+                    itag = item.optInt("itag", -1),
+                    height = height,
+                    fps = fps,
+                    bitrate = item.optInt("bitrate", 0).coerceAtLeast(0),
+                    resolution = qualityLabel,
+                    codec = codec,
+                    mimeType = mimeType,
+                    url = resolvedUrl,
+                    hasUpfrontIndex = true
+                )
+            )
+        }
+        return candidates
+            .groupBy { it.height to it.fps }
+            .mapNotNull { (key, list) ->
+                val (height, fps) = key
+                val chosen = list.maxWithOrNull(
+                    compareBy<RawVideoCandidate> { codecPreferenceScore(it.codec, it.mimeType, height) }
+                        .thenBy { it.bitrate }
+                ) ?: return@mapNotNull null
+                VideoQualityOption(
+                    id = "mux_auth_${height}_${fps}_${chosen.itag}",
+                    label = formatQualityLabel(height, fps, chosen.resolution, isVideoOnly = false),
+                    resolution = chosen.resolution,
+                    height = height,
+                    fps = fps,
+                    bitrate = chosen.bitrate,
+                    codec = chosen.codec,
+                    videoUrl = chosen.url,
+                    audioUrl = null,
+                    isVideoOnly = false,
+                    videoMimeType = chosen.mimeType,
+                    audioMimeType = null
+                )
+            }
+            .sortedWith(
+                compareByDescending<VideoQualityOption> { it.height }
+                    .thenByDescending { it.fps }
+                    .thenByDescending { it.bitrate }
+            )
+    }
+
+    private fun pickBestAudioCandidate(
+        videoMimeType: String,
+        audioCandidates: List<RawAudioCandidate>
+    ): RawAudioCandidate? {
+        if (audioCandidates.isEmpty()) return null
+        val originals = audioCandidates.filter { it.isOriginal }
+        val pool = originals.ifEmpty { audioCandidates }
+        val targetMime = when {
+            videoMimeType.contains("webm") -> "audio/webm"
+            videoMimeType.contains("mp4") -> "audio/mp4"
+            else -> ""
+        }
+        val matched = if (targetMime.isNotEmpty()) pool.filter { it.mimeType == targetMime } else emptyList()
+        return matched.ifEmpty { pool }.maxWithOrNull(
+            compareBy<RawAudioCandidate> { it.averageBitrate }
+                .thenBy { it.bitrate }
+        )
+    }
+
+    private fun resolveFormatUrl(videoId: String, formatJson: JSONObject): String? {
+        val directUrl = formatJson.optString("url").takeIf { it.isNotBlank() }
+        val baseResolved = if (directUrl != null) {
+            directUrl
+        } else {
+            val cipher = formatJson.optString("signatureCipher")
+                .ifBlank { formatJson.optString("cipher") }
+            if (cipher.isBlank()) return null
+            val params = parseFormEncodedParams(cipher)
+            val rawUrl = params["url"]?.takeIf { it.isNotBlank() } ?: return null
+            val obfuscatedSig = params["s"]?.takeIf { it.isNotBlank() } ?: return rawUrl
+            val sigParam = params["sp"]?.takeIf { it.isNotBlank() } ?: "signature"
+            val decodedSig = runCatching {
+                YoutubeJavaScriptPlayerManager.deobfuscateSignature(videoId, obfuscatedSig)
+            }.getOrNull() ?: return null
+            val sep = if (rawUrl.contains('?')) '&' else '?'
+            "$rawUrl$sep$sigParam=${URLEncoder.encode(decodedSig, Charsets.UTF_8.name())}"
+        }
+
+        return runCatching {
+            YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(
+                videoId,
+                baseResolved
+            )
+        }.getOrDefault(baseResolved)
+    }
+
+    private fun parseFormEncodedParams(raw: String): Map<String, String> {
+        val map = HashMap<String, String>()
+        raw.split('&').forEach { pair ->
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                val key = URLDecoder.decode(pair.substring(0, idx), Charsets.UTF_8.name())
+                val value = URLDecoder.decode(pair.substring(idx + 1), Charsets.UTF_8.name())
+                map[key] = value
+            }
+        }
+        return map
+    }
+
+    private fun extractCodecFromMime(rawMime: String): String? {
+        val match = CODECS_PARAM_REGEX.find(rawMime) ?: return null
+        return match.groupValues.getOrNull(1)?.substringBefore(',')?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun pickBestJsonThumbnail(thumbnails: JSONArray?): String? {
+        if (thumbnails == null || thumbnails.length() == 0) return null
+        var bestUrl: String? = null
+        var bestWidth = -1
+        for (i in 0 until thumbnails.length()) {
+            val obj = thumbnails.optJSONObject(i) ?: continue
+            val url = obj.optString("url").takeIf { it.startsWith("http") } ?: continue
+            val width = obj.optInt("width", 0)
+            if (width >= bestWidth) {
+                bestWidth = width
+                bestUrl = url
+            }
+        }
+        return bestUrl
+    }
+
+    /**
+     * Extracts the balanced JSON object assigned to `var <name> = {...}` or `<name> = {...}`
+     * while respecting string literals and escape sequences.
+     */
+    private fun extractAssignedJsonObject(html: String, varName: String): String? {
+        val markerIdx = html.indexOf(varName)
+        if (markerIdx < 0) return null
+        val startBrace = html.indexOf('{', startIndex = markerIdx)
+        if (startBrace < 0) return null
+
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in startBrace until html.length) {
+            val ch = html[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    ch == '\\' -> escaped = true
+                    ch == '"' -> inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            return html.substring(startBrace, i + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun codecPreferenceScore(codecRaw: String?, mimeType: String, height: Int): Int {
+        val codec = codecRaw.orEmpty().lowercase()
+        val isMp4 = mimeType.contains("mp4")
+        val isWebm = mimeType.contains("webm")
+
+        if (codec.startsWith("av01") || codec.contains("av1")) {
+            return if (hasHardwareAv1Decoder) 2 else 0
+        }
+
+        return if (height <= 1080) {
+            when {
+                isMp4 && codec.startsWith("avc") -> 5
+                isWebm && codec.startsWith("vp") -> 4
+                isMp4 -> 3
+                else -> 1
+            }
+        } else {
+            when {
+                isWebm && codec.startsWith("vp") -> 5
+                isMp4 && codec.startsWith("avc") -> 4
+                isMp4 -> 3
+                else -> 1
+            }
+        }
+    }
+
+    private fun isLoginRequiredError(error: Throwable): Boolean {
+        var cursor: Throwable? = error
+        var depth = 0
+        while (cursor != null && depth < 6) {
+            val msg = cursor.message.orEmpty().lowercase()
+            if (msg.contains("login_required") ||
+                msg.contains("sign in to confirm") ||
+                msg.contains("blocked anonymous")
+            ) {
+                return true
+            }
+            cursor = cursor.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun isLoginRequiredOrBlocked(error: Throwable): Boolean {
+        if (error is ReCaptchaException || isLoginRequiredError(error)) return true
+        var cursor: Throwable? = error
+        var depth = 0
+        while (cursor != null && depth < 6) {
+            val msg = cursor.message.orEmpty().lowercase()
+            if (msg.contains("recaptcha") || msg.contains("http 429")) {
+                return true
+            }
+            cursor = cursor.cause
+            depth++
+        }
+        return false
+    }
+
+    private data class RawVideoCandidate(
+        val itag: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrate: Int,
+        val resolution: String,
+        val codec: String?,
+        val mimeType: String,
+        val url: String,
+        val hasUpfrontIndex: Boolean
+    )
+
+    private data class RawAudioCandidate(
+        val bitrate: Int,
+        val averageBitrate: Int,
+        val mimeType: String,
+        val url: String,
+        val isOriginal: Boolean
+    )
+
+    private fun mapErrorMessage(error: Throwable): String = when {
+        isLoginRequiredError(error) ->
+            "YouTube đang tạm chặn tải ẩn danh từ IP mạng này (LOGIN_REQUIRED)."
+        error is ReCaptchaException ->
             "YouTube tạm thời yêu cầu xác minh (HTTP 429). Hãy thử lại hoặc chuyển sang Chế độ dự phòng (WebView)."
-        is IOException ->
+        error is IOException ->
             "Không thể kết nối tới YouTube để lấy luồng video. Kiểm tra mạng rồi thử lại."
-        is ExtractionException ->
-            "Không thể tách luồng phát từ video này (${error.message ?: "lỗi trích xuất"}). Bạn có thể dùng Chế độ dự phòng (WebView)."
+        error is ExtractionException ->
+            "Không thể tách luồng phát từ video này. Bạn có thể thử lại hoặc dùng Chế độ dự phòng (WebView)."
         else ->
             error.message ?: "Đã xảy ra lỗi khi trích xuất luồng video."
     }
@@ -843,11 +1414,15 @@ class StreamRepository(
         private const val PERF_TAG = "PureTubePerf"
         private const val MAX_CACHE_ENTRIES = 15
         private const val CACHE_TTL_MS = 20L * 60L * 1_000L
+        private const val AUTH_CACHE_TTL_MS = 10L * 60L * 1_000L
         private const val UPFRONT_INDEX_MAX_OFFSET = 65_536
         private const val MAX_RELATED_VIDEOS = 25
         private const val MAX_SEARCH_SUGGESTIONS = 8
         private const val MAX_PLAYLIST_ITEMS = 120
         private const val MAX_PLAYLIST_PAGES = 4
+        private const val FALLBACK_MOBILE_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private val CODECS_PARAM_REGEX = Regex("codecs=\"([^\"]+)\"")
         private val VI_DATE_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("d 'thg' M, yyyy", Locale.forLanguageTag("vi-VN"))
         private val RESOLUTION_DIGITS_REGEX = Regex("(\\d+)p")

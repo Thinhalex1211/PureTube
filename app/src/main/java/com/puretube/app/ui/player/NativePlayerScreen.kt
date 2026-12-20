@@ -136,6 +136,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -210,6 +211,7 @@ fun NativePlayerScreen(
     onEnterBackgroundAudioMode: () -> Unit,
     onToggleOrientation: () -> Unit,
     onOpenWebViewFallback: (String) -> Unit,
+    onOpenGoogleSignIn: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val uiState by playerManager.uiState.collectAsStateWithLifecycle()
@@ -419,6 +421,7 @@ fun NativePlayerScreen(
         },
         onRetry = playerManager::retryCurrentVideo,
         onOpenWebViewFallback = openWebViewFallback,
+        onOpenGoogleSignIn = onOpenGoogleSignIn,
         onSelectRelatedVideo = { related ->
             controlsVisible = true
             seekFeedback = null
@@ -578,6 +581,7 @@ fun NativePlayerContent(
     onToggleOrientation: () -> Unit,
     onRetry: () -> Unit,
     onOpenWebViewFallback: () -> Unit,
+    onOpenGoogleSignIn: () -> Unit,
     onSelectRelatedVideo: (RelatedVideoItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1148,8 +1152,10 @@ fun NativePlayerContent(
                     message = uiState.errorMessage,
                     isFullscreen = isLandscape,
                     canFallbackToWebView = uiState.canFallbackToWebView,
+                    showGoogleSignInHint = uiState.showGoogleSignInHint,
                     onRetry = onRetry,
                     onOpenWebViewFallback = onOpenWebViewFallback,
+                    onOpenGoogleSignIn = onOpenGoogleSignIn,
                     onBack = if (isLandscape) onToggleOrientation else onMinimizeToMini
                 )
             }
@@ -2619,8 +2625,10 @@ private fun CompactVideoErrorOverlay(
     message: String,
     isFullscreen: Boolean,
     canFallbackToWebView: Boolean,
+    showGoogleSignInHint: Boolean,
     onRetry: () -> Unit,
     onOpenWebViewFallback: () -> Unit,
+    onOpenGoogleSignIn: () -> Unit,
     onBack: () -> Unit
 ) {
     Box(
@@ -2649,21 +2657,32 @@ private fun CompactVideoErrorOverlay(
                 .align(Alignment.Center)
                 .padding(horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.ErrorOutline,
                 contentDescription = null,
                 tint = PlayerAccentRed,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(26.dp)
             )
             Text(
                 text = message,
                 style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.90f),
-                maxLines = 3,
+                color = Color.White.copy(alpha = 0.94f),
+                textAlign = TextAlign.Center,
+                maxLines = 4,
                 overflow = TextOverflow.Ellipsis
             )
+            if (showGoogleSignInHint) {
+                Text(
+                    text = "Đăng nhập tài khoản Google trong app hoặc đổi mạng Wi-Fi/5G để khắc phục.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedMetadataColor,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -2674,28 +2693,43 @@ private fun CompactVideoErrorOverlay(
                         containerColor = PlayerAccentRed,
                         contentColor = Color.White
                     ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.heightIn(min = 48.dp)
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 42.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text(text = "Thử lại")
                 }
 
                 if (canFallbackToWebView) {
-                    TextButton(
+                    FilledTonalButton(
                         onClick = onOpenWebViewFallback,
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Color.White.copy(alpha = 0.14f),
+                            contentColor = Color.White
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.heightIn(min = 42.dp)
                     ) {
-                        Text(
-                            text = "WebView dự phòng",
-                            color = Color.White
-                        )
+                        Text(text = "WebView dự phòng")
                     }
+                }
+            }
+            if (showGoogleSignInHint) {
+                TextButton(
+                    onClick = onOpenGoogleSignIn,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 36.dp)
+                ) {
+                    Text(
+                        text = "Đăng nhập Google",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFF60A5FA)
+                    )
                 }
             }
         }

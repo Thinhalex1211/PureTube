@@ -121,11 +121,13 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.puretube.app.BuildConfig
+import com.puretube.app.PureTubeApp
 import com.puretube.app.R
 import com.puretube.app.data.adblock.AdBlockFilter
 import com.puretube.app.data.adblock.CosmeticCss
 import com.puretube.app.data.extractor.InitialVideoPreview
 import com.puretube.app.data.extractor.StreamRepository
+import com.puretube.app.data.extractor.YouTubeAuthHelper
 import com.puretube.app.data.updater.AppUpdateChecker
 import com.puretube.app.data.updater.UpdateCheckResult
 import java.net.URLEncoder
@@ -391,6 +393,8 @@ class YouTubeWebViewController(
     /**
      * Switches to WebView Fallback for [videoId], bypassing SPA capture only for that video ID
      * while keeping network & cosmetic ad-blocking fully active.
+     *
+     * Loads `m.youtube.com` directly to avoid `www.youtube.com -> m.youtube.com` redirects.
      */
     fun loadFallbackVideo(videoId: String, watchUrl: String) {
         val resolvedId = StreamRepository.extractVideoId(watchUrl) ?: videoId
@@ -398,7 +402,13 @@ class YouTubeWebViewController(
         _fallbackVideoId.value = resolvedId
         bridge.bypassVideoId = resolvedId
 
-        val targetUrl = watchUrl.ifBlank { "https://m.youtube.com/watch?v=$resolvedId" }
+        val timestamp = runCatching { Uri.parse(watchUrl).getQueryParameter("t") }.getOrNull()
+        val targetUrl = if (resolvedId.isNotBlank()) {
+            val base = "https://m.youtube.com/watch?v=$resolvedId"
+            if (!timestamp.isNullOrBlank()) "$base&t=$timestamp" else base
+        } else {
+            watchUrl.ifBlank { HOME_URL }
+        }
         webView?.let { wv ->
             resumeWebViewIfPaused(wv)
             wv.evaluateJavascript(
@@ -406,6 +416,15 @@ class YouTubeWebViewController(
                 null
             )
             wv.loadUrl(targetUrl)
+        }
+    }
+
+    fun openGoogleSignIn() {
+        isNativePlayerActive = false
+        clearFallbackMode()
+        webView?.let { wv ->
+            resumeWebViewIfPaused(wv)
+            wv.loadUrl(YouTubeAuthHelper.GOOGLE_SIGN_IN_URL)
         }
     }
 
@@ -689,10 +708,12 @@ fun YouTubeBrowserScreen(
     hideShorts: Boolean,
     defaultWebViewPlayback: Boolean,
     autoplayEnabled: Boolean,
+    useAuthForIpBlock: Boolean,
     isObscuredByPlayer: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
     onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
     onToggleAutoplay: (Boolean) -> Unit,
+    onToggleUseAuthForIpBlock: (Boolean) -> Unit,
     onOpenPlaylists: () -> Unit,
     onReturnToNativePlayer: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -911,9 +932,11 @@ fun YouTubeBrowserScreen(
             hideShorts = hideShorts,
             defaultWebViewPlayback = defaultWebViewPlayback,
             autoplayEnabled = autoplayEnabled,
+            useAuthForIpBlock = useAuthForIpBlock,
             onToggleHideShorts = onToggleHideShorts,
             onToggleDefaultWebViewPlayback = onToggleDefaultWebViewPlayback,
             onToggleAutoplay = onToggleAutoplay,
+            onToggleUseAuthForIpBlock = onToggleUseAuthForIpBlock,
             onDismiss = { showSettingsSheet = false }
         )
     }
@@ -940,6 +963,8 @@ private fun configureYouTubeWebView(
         displayZoomControls = false
         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
     }
+    (webView.context.applicationContext as? PureTubeApp)?.webViewUserAgent =
+        webView.settings.userAgentString
 
     webView.addJavascriptInterface(controller.bridge, VideoClickBridge.BRIDGE_NAME)
     webView.setOnScrollChangeListener { _, _, scrollY, _, _ ->
@@ -1403,9 +1428,11 @@ private fun PureTubeSettingsSheet(
     hideShorts: Boolean,
     defaultWebViewPlayback: Boolean,
     autoplayEnabled: Boolean,
+    useAuthForIpBlock: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
     onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
     onToggleAutoplay: (Boolean) -> Unit,
+    onToggleUseAuthForIpBlock: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1465,6 +1492,13 @@ private fun PureTubeSettingsSheet(
                 subtitle = "Bỏ qua trình phát Native và phát video trực tiếp trên trình duyệt chặn quảng cáo",
                 checked = defaultWebViewPlayback,
                 onCheckedChange = onToggleDefaultWebViewPlayback
+            )
+
+            SettingsSwitchCard(
+                title = "Dùng phiên đăng nhập để vượt lỗi chặn IP",
+                subtitle = "Tự động thử lại bằng cookie Google sẵn có (chỉ gửi tới miền YouTube) khi gặp LOGIN_REQUIRED",
+                checked = useAuthForIpBlock,
+                onCheckedChange = onToggleUseAuthForIpBlock
             )
 
             Surface(

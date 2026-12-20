@@ -307,9 +307,17 @@ class PlaybackService : MediaSessionService() {
                 ?: mediaItem.localConfiguration?.uri?.toString()
             val audioUrl = extras?.getString(EXTRA_AUDIO_URL)
             val isHls = extras?.getBoolean(EXTRA_IS_HLS, false) == true
+            val customUserAgent = extras?.getString(EXTRA_USER_AGENT)?.takeIf { it.isNotBlank() }
+            val activeDataSourceFactory: HttpDataSource.Factory = if (customUserAgent != null) {
+                ChunkedHttpDataSource.Factory(
+                    OkHttpDataSource.Factory(PureTubeHttpClient.instance).setUserAgent(customUserAgent)
+                )
+            } else {
+                httpDataSourceFactory
+            }
 
             if (!videoUrl.isNullOrBlank() && !audioUrl.isNullOrBlank()) {
-                val progressiveFactory = ProgressiveMediaSource.Factory(httpDataSourceFactory)
+                val progressiveFactory = ProgressiveMediaSource.Factory(activeDataSourceFactory)
                 val videoItem = MediaItem.Builder()
                     .setUri(videoUrl)
                     .setMimeType(extras?.getString(EXTRA_VIDEO_MIME))
@@ -334,10 +342,18 @@ class PlaybackService : MediaSessionService() {
                     .setUri(videoUrl)
                     .setMimeType(MimeTypes.APPLICATION_M3U8)
                     .build()
-                return delegate.createMediaSource(hlsItem)
+                return if (customUserAgent != null) {
+                    DefaultMediaSourceFactory(activeDataSourceFactory).createMediaSource(hlsItem)
+                } else {
+                    delegate.createMediaSource(hlsItem)
+                }
             }
 
-            return delegate.createMediaSource(mediaItem)
+            return if (customUserAgent != null) {
+                DefaultMediaSourceFactory(activeDataSourceFactory).createMediaSource(mediaItem)
+            } else {
+                delegate.createMediaSource(mediaItem)
+            }
         }
 
         override fun setDrmSessionManagerProvider(
@@ -517,5 +533,6 @@ class PlaybackService : MediaSessionService() {
         const val EXTRA_IS_HLS = "puretube_is_hls"
         const val EXTRA_VIDEO_MIME = "puretube_video_mime"
         const val EXTRA_AUDIO_MIME = "puretube_audio_mime"
+        const val EXTRA_USER_AGENT = "puretube_user_agent"
     }
 }

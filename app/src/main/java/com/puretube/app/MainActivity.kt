@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val app = application as PureTubeApp
-        preferences = PureTubePreferences(applicationContext)
+        preferences = app.preferences
         playerManager = PlayerManager(
             context = applicationContext,
             streamRepository = app.streamRepository,
@@ -128,6 +128,7 @@ class MainActivity : ComponentActivity() {
             val hideShorts by preferences.hideShorts.collectAsStateWithLifecycle()
             val defaultWebViewPlayback by preferences.defaultWebViewPlayback.collectAsStateWithLifecycle()
             val autoplayEnabled by preferences.autoplayEnabled.collectAsStateWithLifecycle()
+            val useAuthForIpBlock by preferences.useAuthForIpBlock.collectAsStateWithLifecycle()
             val playlistsVisible by isPlaylistsVisible.collectAsStateWithLifecycle()
             val activeLocalPlaylistId by selectedLocalPlaylistId.collectAsStateWithLifecycle()
             val remotePlState by remotePlaylistState.collectAsStateWithLifecycle()
@@ -180,10 +181,12 @@ class MainActivity : ComponentActivity() {
                             hideShorts = hideShorts,
                             defaultWebViewPlayback = defaultWebViewPlayback,
                             autoplayEnabled = autoplayEnabled,
+                            useAuthForIpBlock = useAuthForIpBlock,
                             isObscuredByPlayer = isExpandedActive || pipMode || playlistsVisible,
                             onToggleHideShorts = preferences::setHideShorts,
                             onToggleDefaultWebViewPlayback = preferences::setDefaultWebViewPlayback,
                             onToggleAutoplay = ::toggleAutoplayPreference,
+                            onToggleUseAuthForIpBlock = preferences::setUseAuthForIpBlock,
                             onOpenPlaylists = ::openLocalPlaylistsLibrary,
                             onReturnToNativePlayer = { videoId ->
                                 openNativePlayer(
@@ -215,7 +218,8 @@ class MainActivity : ComponentActivity() {
                                 onEnterPip = ::enterPictureInPicture,
                                 onEnterBackgroundAudioMode = ::enterBackgroundAudioMode,
                                 onToggleOrientation = ::togglePlayerOrientation,
-                                onOpenWebViewFallback = ::switchToWebViewFallback
+                                onOpenWebViewFallback = ::switchToWebViewFallback,
+                                onOpenGoogleSignIn = ::openGoogleSignIn
                             )
                         }
 
@@ -507,6 +511,16 @@ class MainActivity : ComponentActivity() {
         } else {
             webViewController.syncNativePlayerActive(false)
         }
+    }
+
+    private fun openGoogleSignIn() {
+        closePlayerJob?.cancel()
+        isClosingPlayer.value = false
+        playerManager.stopPlayback()
+        playerMode.value = PlayerDisplayMode.HIDDEN
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        updateSystemBarsVisibility(immersive = false)
+        webViewController.openGoogleSignIn()
     }
 
     companion object {
