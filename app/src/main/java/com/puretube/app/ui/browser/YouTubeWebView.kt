@@ -240,7 +240,8 @@ class YouTubeWebViewController(
     suspend fun fetchPlayerViaWebView(
         videoId: String,
         mobileAuth: YouTubeAuthContext,
-        wwwAuth: YouTubeAuthContext
+        wwwAuth: YouTubeAuthContext,
+        excludedClients: Set<String> = emptySet()
     ): WebViewInnerTubeResult {
         val requestId = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<WebViewInnerTubeResult>()
@@ -261,7 +262,8 @@ class YouTubeWebViewController(
                     requestId = requestId,
                     videoId = videoId,
                     mobileAuthHeader = mobileAuth.authorizationHeader,
-                    wwwAuthHeader = wwwAuth.authorizationHeader
+                    wwwAuthHeader = wwwAuth.authorizationHeader,
+                    excludedClients = excludedClients
                 )
                 wv.evaluateJavascript(script, null)
                 null
@@ -287,22 +289,77 @@ class YouTubeWebViewController(
         }
     }
 
+    /**
+     * Fetches `/youtubei/v1/next` inside the live Chromium session to populate Related Videos
+     * after Tier-2 `/player` fallback begins playing. Never blocks startup.
+     */
+    suspend fun fetchNextJsonViaWebView(
+        videoId: String,
+        mobileAuth: YouTubeAuthContext?,
+        wwwAuth: YouTubeAuthContext?
+    ): String? {
+        val requestId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<WebViewInnerTubeResult>()
+        pendingInnerTubeRequests[requestId] = deferred
+
+        var temporarilyResumed = false
+        try {
+            val ok = withContext(Dispatchers.Main.immediate) {
+                val wv = webView ?: return@withContext false
+                if (!isYouTubeHost(wv.url)) return@withContext false
+                if (isWebViewPaused) {
+                    temporarilyResumed = true
+                    resumeWebViewIfPaused(wv)
+                }
+                val script = buildWebViewNextFetchScript(
+                    requestId = requestId,
+                    videoId = videoId,
+                    mobileAuthHeader = mobileAuth?.authorizationHeader.orEmpty(),
+                    wwwAuthHeader = wwwAuth?.authorizationHeader.orEmpty()
+                )
+                wv.evaluateJavascript(script, null)
+                true
+            }
+            if (!ok) {
+                pendingInnerTubeRequests.remove(requestId)
+                return null
+            }
+            val result = withTimeoutOrNull(INNERTUBE_WEBVIEW_TIMEOUT_MS) {
+                deferred.await()
+            }
+            return result?.takeIf { it.ok }?.playerJson
+        } finally {
+            pendingInnerTubeRequests.remove(requestId)
+            if (temporarilyResumed) {
+                withContext(Dispatchers.Main.immediate) {
+                    val wv = webView
+                    if (wv != null && isNativePlayerActive && _fallbackVideoId.value == null) {
+                        pauseWebViewIfActive(wv)
+                    }
+                }
+            }
+        }
+    }
+
     private fun buildWebViewInnerTubeFetchScript(
         requestId: String,
         videoId: String,
         mobileAuthHeader: String,
-        wwwAuthHeader: String
+        wwwAuthHeader: String,
+        excludedClients: Set<String>
     ): String {
         val qReq = JSONObject.quote(requestId)
         val qVid = JSONObject.quote(videoId)
         val qMobileAuth = JSONObject.quote(mobileAuthHeader)
         val qWwwAuth = JSONObject.quote(wwwAuthHeader)
+        val excludedJson = org.json.JSONArray(excludedClients.toList()).toString()
         return """
             (function() {
                 var reqId = $qReq;
                 var vid = $qVid;
                 var mAuth = $qMobileAuth;
                 var wAuth = $qWwwAuth;
+                var excluded = $excludedJson;
                 function finish(obj) {
                     try {
                         if (window.PureTubeInnerTube && window.PureTubeInnerTube.onResult) {
@@ -352,12 +409,34 @@ class YouTubeWebViewController(
                             contentPlaybackContext: Object.assign({ html5Preference: 'HTML5_PREF_WANTS' }, sts ? { signatureTimestamp: sts } : {})
                         };
 
+                        // Prioritize clients that do not require Web BotGuard poToken (TVHTML5, ANDROID_VR)
+                        // before falling back to MWEB / WEB.
                         var clients = [
                             {
-                                name: 'MWEB',
+                                name: 'TVHTML5',
+                                useAuth: true,
+                                uaOverride: '',
                                 client: {
-                                    clientName: 'MWEB',
-                                    clientVersion: mwebVer,
+                                    clientName: 'TVHTML5',
+                                    clientVersion: '7.20250312.16.00',
+                                    hl: hl,
+                                    gl: gl,
+                                    visitorData: visitorData || undefined
+                                },
+                                thirdParty: null
+                            },
+                            {
+                                name: 'ANDROID_VR',
+                                useAuth: false,
+                                uaOverride: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+                                client: {
+                                    clientName: 'ANDROID_VR',
+                                    clientVersion: '1.60.19',
+                                    deviceMake: 'Oculus',
+                                    deviceModel: 'Quest 3',
+                                    osName: 'Android',
+                                    osVersion: '12L',
+                                    androidSdkVersion: 32,
                                     hl: hl,
                                     gl: gl,
                                     visitorData: visitorData || undefined
@@ -366,6 +445,8 @@ class YouTubeWebViewController(
                             },
                             {
                                 name: 'TVHTML5_EMB',
+                                useAuth: true,
+                                uaOverride: '',
                                 client: {
                                     clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
                                     clientVersion: '2.0',
@@ -376,7 +457,22 @@ class YouTubeWebViewController(
                                 thirdParty: { embedUrl: 'https://www.youtube.com/' }
                             },
                             {
+                                name: 'MWEB',
+                                useAuth: true,
+                                uaOverride: '',
+                                client: {
+                                    clientName: 'MWEB',
+                                    clientVersion: mwebVer,
+                                    hl: hl,
+                                    gl: gl,
+                                    visitorData: visitorData || undefined
+                                },
+                                thirdParty: null
+                            },
+                            {
                                 name: 'WEB',
+                                useAuth: true,
+                                uaOverride: '',
                                 client: {
                                     clientName: 'WEB',
                                     clientVersion: mwebVer,
@@ -390,6 +486,10 @@ class YouTubeWebViewController(
 
                         for (var idx = 0; idx < clients.length; idx++) {
                             var entry = clients[idx];
+                            if (excluded.indexOf(entry.name) !== -1) {
+                                diags.push(entry.name + ':SKIP');
+                                continue;
+                            }
                             try {
                                 var bodyObj = {
                                     context: Object.assign({ client: entry.client }, entry.thirdParty ? { thirdParty: entry.thirdParty } : {}),
@@ -400,15 +500,17 @@ class YouTubeWebViewController(
                                 };
                                 var headers = {
                                     'Content-Type': 'application/json',
-                                    'X-Goog-AuthUser': '0',
                                     'X-Origin': origin
                                 };
-                                if (authHeader) headers['Authorization'] = authHeader;
+                                if (entry.useAuth) {
+                                    headers['X-Goog-AuthUser'] = '0';
+                                    if (authHeader) headers['Authorization'] = authHeader;
+                                }
                                 if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
 
                                 var resp = await fetch(endpoint, {
                                     method: 'POST',
-                                    credentials: 'include',
+                                    credentials: entry.useAuth ? 'include' : 'omit',
                                     headers: headers,
                                     body: JSON.stringify(bodyObj)
                                 });
@@ -425,7 +527,7 @@ class YouTubeWebViewController(
                                         clientName: entry.name,
                                         playerJson: JSON.stringify(data),
                                         diagnostic: diags.concat([entry.name + ':OK']).join(', '),
-                                        userAgent: ua
+                                        userAgent: entry.uaOverride || ua
                                     });
                                     return;
                                 }
@@ -454,6 +556,83 @@ class YouTubeWebViewController(
                             diagnostic: 'js_err:' + String(e && e.message || e).slice(0, 48),
                             userAgent: ua
                         });
+                    }
+                })();
+            })();
+        """.trimIndent()
+    }
+
+    private fun buildWebViewNextFetchScript(
+        requestId: String,
+        videoId: String,
+        mobileAuthHeader: String,
+        wwwAuthHeader: String
+    ): String {
+        val qReq = JSONObject.quote(requestId)
+        val qVid = JSONObject.quote(videoId)
+        val qMobileAuth = JSONObject.quote(mobileAuthHeader)
+        val qWwwAuth = JSONObject.quote(wwwAuthHeader)
+        return """
+            (function() {
+                var reqId = $qReq;
+                var vid = $qVid;
+                var mAuth = $qMobileAuth;
+                var wAuth = $qWwwAuth;
+                function finish(obj) {
+                    try {
+                        if (window.PureTubeInnerTube && window.PureTubeInnerTube.onResult) {
+                            window.PureTubeInnerTube.onResult(reqId, JSON.stringify(obj));
+                        }
+                    } catch (e) {}
+                }
+                (async function() {
+                    try {
+                        var origin = window.location.origin || 'https://m.youtube.com';
+                        var authHeader = origin.indexOf('m.youtube.com') !== -1 ? mAuth : wAuth;
+                        var cfg = (window.ytcfg && window.ytcfg.get) ? window.ytcfg : null;
+                        var apiKey = (cfg && cfg.get('INNERTUBE_API_KEY')) || '';
+                        var visitorData = (cfg && cfg.get('VISITOR_DATA')) || '';
+                        var baseCtx = (cfg && cfg.get('INNERTUBE_CONTEXT')) || {};
+                        var baseClient = (baseCtx && baseCtx.client) || {};
+                        var hl = baseClient.hl || 'vi';
+                        var gl = baseClient.gl || 'VN';
+                        var ver = (cfg && cfg.get('INNERTUBE_CLIENT_VERSION')) || '2.20261201.00.00';
+
+                        var endpoint = origin + '/youtubei/v1/next?prettyPrint=false' + (apiKey ? ('&key=' + encodeURIComponent(apiKey)) : '');
+                        var headers = {
+                            'Content-Type': 'application/json',
+                            'X-Goog-AuthUser': '0',
+                            'X-Origin': origin
+                        };
+                        if (authHeader) headers['Authorization'] = authHeader;
+                        if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+
+                        var bodyObj = {
+                            context: {
+                                client: {
+                                    clientName: origin.indexOf('m.youtube.com') !== -1 ? 'MWEB' : 'WEB',
+                                    clientVersion: ver,
+                                    hl: hl,
+                                    gl: gl,
+                                    visitorData: visitorData || undefined
+                                }
+                            },
+                            videoId: vid
+                        };
+                        var resp = await fetch(endpoint, {
+                            method: 'POST',
+                            credentials: 'include',
+                            headers: headers,
+                            body: JSON.stringify(bodyObj)
+                        });
+                        if (!resp.ok) {
+                            finish({ ok: false, diagnostic: 'HTTP' + resp.status });
+                            return;
+                        }
+                        var text = await resp.text();
+                        finish({ ok: true, clientName: 'NEXT', playerJson: text, diagnostic: 'OK' });
+                    } catch (e) {
+                        finish({ ok: false, diagnostic: String(e && e.message || e).slice(0, 40) });
                     }
                 })();
             })();

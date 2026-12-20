@@ -317,8 +317,12 @@ class ChunkedHttpDataSource(
             if (!host.contains("googlevideo.com")) return false
             val uriText = uri.toString().lowercase()
             if (uriText.contains(".m3u8") || uriText.contains("/hls_")) return false
+            // Never rewrite URLs that already carry a signed query `range=` parameter
+            if (EXISTING_RANGE_PARAM_REGEX.containsMatchIn(uriText)) return false
             return true
         }
+
+        private val EXISTING_RANGE_PARAM_REGEX = Regex("(?:[?&]|%3f|%26)range(?:=|%3d)")
 
         private fun computeRemainingLength(
             startPos: Long,

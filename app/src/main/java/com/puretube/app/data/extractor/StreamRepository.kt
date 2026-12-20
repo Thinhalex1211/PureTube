@@ -43,6 +43,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.time.LocalDate
 import java.time.OffsetDateTime
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -132,7 +133,8 @@ data class ExtractedStreamData(
     val relatedVideos: List<RelatedVideoItem>,
     val preferredUserAgent: String? = null,
     val preferredCookieHeader: String? = null,
-    val fromAuthenticatedFallback: Boolean = false
+    val fromAuthenticatedFallback: Boolean = false,
+    val sourceClientName: String? = null
 )
 
 /**
@@ -190,8 +192,18 @@ class StreamRepository(
         suspend (
             videoId: String,
             mobileAuth: YouTubeAuthContext,
-            wwwAuth: YouTubeAuthContext
+            wwwAuth: YouTubeAuthContext,
+            excludedClients: Set<String>
         ) -> WebViewInnerTubeResult
+    )? = null
+
+    @Volatile
+    var webViewNextFetcher: (
+        suspend (
+            videoId: String,
+            mobileAuth: YouTubeAuthContext?,
+            wwwAuth: YouTubeAuthContext?
+        ) -> String?
     )? = null
 
     fun isPrefetchCircuitBroken(): Boolean = prefetchCircuitBroken
@@ -214,13 +226,14 @@ class StreamRepository(
 
     suspend fun loadStreamsWithMeta(
         videoIdOrUrl: String,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        excludedClients: Set<String> = emptySet()
     ): StreamLoadOutcome {
         val videoId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
         val watchUrl = buildWatchUrl(videoIdOrUrl, videoId)
         val requestToken = latestRequestToken.incrementAndGet()
 
-        if (!forceRefresh) {
+        if (!forceRefresh && excludedClients.isEmpty()) {
             getCachedStream(videoId)?.let { cached ->
                 val hitState = StreamExtractionState.Success(cached)
                 if (latestRequestToken.get() == requestToken) {
@@ -237,7 +250,11 @@ class StreamRepository(
             watchUrl = watchUrl
         )
 
-        val result = extractStreams(videoIdOrUrl, forceRefresh = forceRefresh)
+        val result = extractStreams(
+            videoIdOrUrl = videoIdOrUrl,
+            forceRefresh = forceRefresh || excludedClients.isNotEmpty(),
+            excludedClients = excludedClients
+        )
         val nextState = result.fold(
             onSuccess = { StreamExtractionState.Success(it) },
             onFailure = { error ->
@@ -267,12 +284,13 @@ class StreamRepository(
 
     suspend fun extractStreams(
         videoIdOrUrl: String,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        excludedClients: Set<String> = emptySet()
     ): Result<ExtractedStreamData> = withContext(ioDispatcher) {
         val parsedId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl.trim()
         val watchUrl = buildWatchUrl(videoIdOrUrl, parsedId)
 
-        if (!forceRefresh) {
+        if (!forceRefresh && excludedClients.isEmpty()) {
             getCachedStream(parsedId)?.let { return@withContext Result.success(it) }
         } else {
             invalidate(parsedId)
@@ -281,7 +299,8 @@ class StreamRepository(
         val deferred = obtainOrStartExtraction(
             videoId = parsedId,
             watchUrl = watchUrl,
-            forceRefresh = forceRefresh
+            forceRefresh = forceRefresh || excludedClients.isNotEmpty(),
+            excludedClients = excludedClients
         )
         deferred.await()
     }
@@ -349,19 +368,24 @@ class StreamRepository(
     private fun obtainOrStartExtraction(
         videoId: String,
         watchUrl: String,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        excludedClients: Set<String> = emptySet()
     ): Deferred<Result<ExtractedStreamData>> {
-        if (!forceRefresh) {
+        if (!forceRefresh && excludedClients.isEmpty()) {
             inFlightExtractions[videoId]?.takeIf { it.isActive }?.let { return it }
         }
         val created = repoScope.async {
             try {
+                // Skip anonymous Tier-1 call when retrying specifically for an alternate Tier-2 client
+                if (excludedClients.isNotEmpty()) {
+                    throw IllegalStateException("SKIP_TIER1_FOR_CLIENT_RETRY (LOGIN_REQUIRED)")
+                }
                 val streamInfo = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
                 val data = buildExtractedStreamData(
                     fallbackVideoId = videoId,
                     watchUrl = watchUrl,
                     info = streamInfo
-                )
+                ).copy(sourceClientName = "NEWPIPE")
 
                 val hasPlayableSource = data.qualityOptions.isNotEmpty() ||
                     !data.hlsUrl.isNullOrBlank()
@@ -388,7 +412,8 @@ class StreamRepository(
                             videoId = videoId,
                             watchUrl = watchUrl,
                             tier1Error = tier1Error,
-                            t1Diag = t1Diag
+                            t1Diag = t1Diag,
+                            excludedClients = excludedClients
                         )
                     } else {
                         Result.failure(
@@ -772,18 +797,199 @@ class StreamRepository(
         if (offsetDateTime != null) {
             return offsetDateTime.toLocalDate().format(VI_DATE_FORMATTER)
         }
-        val textual = info.textualUploadDate?.trim().orEmpty()
-        if (textual.isEmpty()) return ""
+        return formatUploadDateVietnamese(info.textualUploadDate.orEmpty())
+    }
 
-        // YouTube often places raw ISO-8601 timestamps into textualUploadDate
-        runCatching { OffsetDateTime.parse(textual).toLocalDate() }
+    /**
+     * Normalizes ISO-8601 timestamps (such as `2026-12-15T21:43:15-08:00`) and plain
+     * `YYYY-MM-DD` strings into concise Vietnamese dates (`15 thg 12, 2026`).
+     */
+    private fun formatUploadDateVietnamese(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        runCatching { OffsetDateTime.parse(trimmed).toLocalDate() }
             .getOrNull()
             ?.let { return it.format(VI_DATE_FORMATTER) }
-        runCatching { LocalDate.parse(textual) }
+        runCatching { ZonedDateTime.parse(trimmed).toLocalDate() }
             .getOrNull()
             ?.let { return it.format(VI_DATE_FORMATTER) }
+        runCatching { LocalDate.parse(trimmed) }
+            .getOrNull()
+            ?.let { return it.format(VI_DATE_FORMATTER) }
+        ISO_DATE_PREFIX_REGEX.find(trimmed)?.let { match ->
+            val y = match.groupValues[1].toIntOrNull()
+            val m = match.groupValues[2].toIntOrNull()
+            val d = match.groupValues[3].toIntOrNull()
+            if (y != null && m != null && d != null) {
+                runCatching { LocalDate.of(y, m, d).format(VI_DATE_FORMATTER) }
+                    .getOrNull()
+                    ?.let { return it }
+            }
+        }
+        return trimmed
+    }
 
-        return textual
+    /**
+     * Lightweight background call to `/youtubei/v1/next` inside the live Chromium session
+     * to populate Related Videos when Tier-2 `/player` fallback started with an empty list.
+     */
+    suspend fun fetchRelatedVideosViaWebView(videoId: String): List<RelatedVideoItem> =
+        withContext(ioDispatcher) {
+            val fetcher = webViewNextFetcher ?: return@withContext emptyList()
+            val cookieHeader = YouTubeAuthHelper.readYouTubeCookies()
+            val sapisid = YouTubeAuthHelper.extractSapisid(cookieHeader)
+            val mobileAuth = sapisid?.let {
+                YouTubeAuthContext(
+                    cookieHeader = cookieHeader.orEmpty(),
+                    sapisid = it,
+                    origin = YouTubeAuthHelper.MOBILE_YOUTUBE_URL,
+                    authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
+                        it,
+                        YouTubeAuthHelper.MOBILE_YOUTUBE_URL
+                    )
+                )
+            }
+            val wwwAuth = sapisid?.let {
+                YouTubeAuthContext(
+                    cookieHeader = cookieHeader.orEmpty(),
+                    sapisid = it,
+                    origin = YouTubeAuthHelper.YOUTUBE_ORIGIN,
+                    authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
+                        it,
+                        YouTubeAuthHelper.YOUTUBE_ORIGIN
+                    )
+                )
+            }
+            val rawJson = try {
+                fetcher(videoId, mobileAuth, wwwAuth)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                null
+            } ?: return@withContext emptyList()
+
+            runCatching { parseRelatedFromNextJson(rawJson, videoId) }
+                .getOrDefault(emptyList())
+        }
+
+    private fun parseRelatedFromNextJson(rawJson: String, currentVideoId: String): List<RelatedVideoItem> {
+        val root = JSONObject(rawJson)
+        val collected = linkedMapOf<String, RelatedVideoItem>()
+
+        fun collectNode(node: Any?) {
+            if (collected.size >= MAX_RELATED_VIDEOS || node == null) return
+            when (node) {
+                is JSONObject -> {
+                    val videoRenderer = node.optJSONObject("compactVideoRenderer")
+                        ?: node.optJSONObject("videoWithContextRenderer")
+                    if (videoRenderer != null) {
+                        val vid = videoRenderer.optString("videoId")
+                        if (YOUTUBE_ID_REGEX.matches(vid) && vid != currentVideoId && !collected.containsKey(vid)) {
+                            val title = extractRunsOrSimpleText(videoRenderer.optJSONObject("title"))
+                                .ifBlank { extractRunsOrSimpleText(videoRenderer.optJSONObject("headline")) }
+                            if (title.isNotBlank()) {
+                                val uploader = extractRunsOrSimpleText(videoRenderer.optJSONObject("shortBylineText"))
+                                    .ifBlank { extractRunsOrSimpleText(videoRenderer.optJSONObject("longBylineText")) }
+                                    .substringBefore(" • ")
+                                    .ifBlank { "YouTube" }
+                                val thumb = pickBestJsonThumbnail(
+                                    videoRenderer.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                                ) ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+                                val durationSec = parseDurationTextSeconds(
+                                    extractRunsOrSimpleText(videoRenderer.optJSONObject("lengthText"))
+                                )
+                                collected[vid] = RelatedVideoItem(
+                                    videoId = vid,
+                                    title = title,
+                                    uploaderName = uploader,
+                                    durationSeconds = durationSec,
+                                    viewCount = -1L,
+                                    thumbnailUrl = thumb,
+                                    watchUrl = "https://www.youtube.com/watch?v=$vid"
+                                )
+                            }
+                        }
+                    }
+
+                    val lockup = node.optJSONObject("lockupViewModel")
+                    if (lockup != null) {
+                        val vid = lockup.optString("contentId")
+                        if (YOUTUBE_ID_REGEX.matches(vid) && vid != currentVideoId && !collected.containsKey(vid)) {
+                            val title = lockup.optJSONObject("metadata")
+                                ?.optJSONObject("lockupMetadataViewModel")
+                                ?.optJSONObject("title")
+                                ?.optString("content")
+                                .orEmpty()
+                                .trim()
+                            if (title.isNotBlank()) {
+                                val uploader = lockup.optJSONObject("metadata")
+                                    ?.optJSONObject("lockupMetadataViewModel")
+                                    ?.optJSONObject("metadata")
+                                    ?.optJSONObject("contentMetadataViewModel")
+                                    ?.optJSONArray("metadataRows")
+                                    ?.optJSONObject(0)
+                                    ?.optJSONArray("metadataParts")
+                                    ?.optJSONObject(0)
+                                    ?.optJSONObject("text")
+                                    ?.optString("content")
+                                    .orEmpty()
+                                    .ifBlank { "YouTube" }
+                                val thumb = pickBestJsonThumbnail(
+                                    lockup.optJSONObject("contentImage")
+                                        ?.optJSONObject("thumbnailViewModel")
+                                        ?.optJSONObject("image")
+                                        ?.optJSONArray("sources")
+                                ) ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+                                collected[vid] = RelatedVideoItem(
+                                    videoId = vid,
+                                    title = title,
+                                    uploaderName = uploader,
+                                    durationSeconds = 0L,
+                                    viewCount = -1L,
+                                    thumbnailUrl = thumb,
+                                    watchUrl = "https://www.youtube.com/watch?v=$vid"
+                                )
+                            }
+                        }
+                    }
+
+                    val keys = node.keys()
+                    while (keys.hasNext() && collected.size < MAX_RELATED_VIDEOS) {
+                        collectNode(node.opt(keys.next()))
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        if (collected.size >= MAX_RELATED_VIDEOS) break
+                        collectNode(node.opt(i))
+                    }
+                }
+            }
+        }
+
+        collectNode(root)
+        return collected.values.toList()
+    }
+
+    private fun extractRunsOrSimpleText(obj: JSONObject?): String {
+        if (obj == null) return ""
+        obj.optString("simpleText").takeIf { it.isNotBlank() }?.let { return it.trim() }
+        val runs = obj.optJSONArray("runs") ?: return ""
+        return buildString {
+            for (i in 0 until runs.length()) {
+                append(runs.optJSONObject(i)?.optString("text").orEmpty())
+            }
+        }.trim()
+    }
+
+    private fun parseDurationTextSeconds(text: String): Long {
+        if (text.isBlank() || !text.contains(':')) return 0L
+        val parts = text.trim().split(':').mapNotNull { it.toLongOrNull() }
+        return when (parts.size) {
+            2 -> parts[0] * 60L + parts[1]
+            3 -> parts[0] * 3600L + parts[1] * 60L + parts[2]
+            else -> 0L
+        }
     }
 
     private fun resolveDescriptionText(description: Description?): String {
@@ -903,7 +1109,8 @@ class StreamRepository(
         videoId: String,
         watchUrl: String,
         tier1Error: Throwable,
-        t1Diag: String
+        t1Diag: String,
+        excludedClients: Set<String>
     ): Result<ExtractedStreamData> {
         val cookieHeader = YouTubeAuthHelper.readYouTubeCookies()
         val sapisid = YouTubeAuthHelper.extractSapisid(cookieHeader)
@@ -938,11 +1145,11 @@ class StreamRepository(
 
         val diagParts = mutableListOf<String>()
 
-        // Tier 2a (Primary): run InnerTube /player inside Chromium YouTubeWebView (MWEB -> TV_EMB -> WEB)
+        // Tier 2a (Primary): Chromium YouTubeWebView (TVHTML5 -> ANDROID_VR -> TVHTML5_EMB -> MWEB -> WEB)
         val wvFetcher = webViewPlayerFetcher
         if (wvFetcher != null) {
             val wvResult = try {
-                wvFetcher(videoId, mobileAuth, wwwAuth)
+                wvFetcher(videoId, mobileAuth, wwwAuth, excludedClients)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (t: Throwable) {
@@ -952,13 +1159,16 @@ class StreamRepository(
                 val ua = wvResult.userAgent?.takeIf { it.isNotBlank() }
                     ?: userAgentProvider()?.takeIf { it.isNotBlank() }
                     ?: FALLBACK_MOBILE_USER_AGENT
+                // Do NOT attach Web cookies when playing ANDROID_VR streams
+                val effectiveCookie = if (wvResult.clientName == "ANDROID_VR") null else cookieHeader
                 val parsed = runCatching {
                     parsePlayerResponseJson(
                         videoId = videoId,
                         watchUrl = watchUrl,
                         playerJsonStr = wvResult.playerJson,
                         userAgent = ua,
-                        cookieHeader = cookieHeader
+                        cookieHeader = effectiveCookie,
+                        sourceClientName = wvResult.clientName
                     )
                 }.getOrNull()
                 if (parsed != null && (parsed.qualityOptions.isNotEmpty() || !parsed.hlsUrl.isNullOrBlank())) {
@@ -975,27 +1185,29 @@ class StreamRepository(
         }
 
         // Tier 2b (Secondary): OkHttp GET m.youtube.com/watch?v= with merged cookie + X-Goog-AuthUser: 0
-        val mobileUa = userAgentProvider()?.takeIf { it.isNotBlank() } ?: FALLBACK_MOBILE_USER_AGENT
-        val webDiag: String = try {
-            val parsedResult = extractViaAuthenticatedMobileWeb(
-                videoId = videoId,
-                watchUrl = watchUrl,
-                authContext = mobileAuth,
-                userAgent = mobileUa
-            )
-            val data = parsedResult.first
-            if (data != null && (data.qualityOptions.isNotEmpty() || !data.hlsUrl.isNullOrBlank())) {
-                putCachedStream(videoId, data)
-                Log.d(PERF_TAG, "Tier-2b mobile HTML fallback succeeded for $videoId")
-                return Result.success(data)
+        if (!excludedClients.contains("HTML")) {
+            val mobileUa = userAgentProvider()?.takeIf { it.isNotBlank() } ?: FALLBACK_MOBILE_USER_AGENT
+            val webDiag: String = try {
+                val parsedResult = extractViaAuthenticatedMobileWeb(
+                    videoId = videoId,
+                    watchUrl = watchUrl,
+                    authContext = mobileAuth,
+                    userAgent = mobileUa
+                )
+                val data = parsedResult.first
+                if (data != null && (data.qualityOptions.isNotEmpty() || !data.hlsUrl.isNullOrBlank())) {
+                    putCachedStream(videoId, data)
+                    Log.d(PERF_TAG, "Tier-2b mobile HTML fallback succeeded for $videoId")
+                    return Result.success(data)
+                }
+                "HTML(${parsedResult.second})"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                "HTML(${t.javaClass.simpleName})"
             }
-            "HTML(${parsedResult.second})"
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (t: Throwable) {
-            "HTML(${t.javaClass.simpleName})"
+            diagParts.add(webDiag)
         }
-        diagParts.add(webDiag)
 
         val combinedT2 = diagParts.joinToString("; ")
         Log.w(PERF_TAG, "Tier-2 failed for $videoId -> T1: $t1Diag | T2: $combinedT2")
@@ -1056,7 +1268,8 @@ class StreamRepository(
             watchUrl = watchUrl,
             playerJsonStr = playerJsonStr,
             userAgent = userAgent,
-            cookieHeader = authContext.cookieHeader
+            cookieHeader = authContext.cookieHeader,
+            sourceClientName = "HTML"
         )
         return if (parsed != null && (parsed.qualityOptions.isNotEmpty() || !parsed.hlsUrl.isNullOrBlank())) {
             parsed to "OK"
@@ -1070,7 +1283,8 @@ class StreamRepository(
         watchUrl: String,
         playerJsonStr: String,
         userAgent: String,
-        cookieHeader: String
+        cookieHeader: String?,
+        sourceClientName: String
     ): ExtractedStreamData? {
         val playerJson = JSONObject(playerJsonStr)
         val playabilityStatus = playerJson.optJSONObject("playabilityStatus")
@@ -1093,10 +1307,10 @@ class StreamRepository(
         val viewCount = videoDetails?.optString("viewCount")?.toLongOrNull() ?: -1L
         val description = videoDetails?.optString("shortDescription").orEmpty()
         val isLive = videoDetails?.optBoolean("isLiveContent", false) == true && durationSeconds == 0L
-        val rawDate = microformat?.optString("publishDate").orEmpty()
-        val formattedDate = rawDate.takeIf { it.isNotBlank() }?.let {
-            runCatching { LocalDate.parse(it).format(VI_DATE_FORMATTER) }.getOrDefault(it)
-        }.orEmpty()
+        val rawDate = microformat?.optString("publishDate")
+            ?.takeIf { it.isNotBlank() }
+            ?: microformat?.optString("uploadDate").orEmpty()
+        val formattedDate = formatUploadDateVietnamese(rawDate)
         val thumbUrl = pickBestJsonThumbnail(videoDetails?.optJSONObject("thumbnail")?.optJSONArray("thumbnails"))
             ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
 
@@ -1140,7 +1354,8 @@ class StreamRepository(
             relatedVideos = emptyList(),
             preferredUserAgent = userAgent,
             preferredCookieHeader = cookieHeader,
-            fromAuthenticatedFallback = true
+            fromAuthenticatedFallback = true,
+            sourceClientName = sourceClientName
         )
     }
 
@@ -1549,6 +1764,7 @@ class StreamRepository(
         private const val MAX_PLAYLIST_PAGES = 4
         private const val FALLBACK_MOBILE_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private val ISO_DATE_PREFIX_REGEX = Regex("^(\\d{4})-(\\d{2})-(\\d{2})")
         private val UMP_OR_SABR_REGEX = Regex("(?:[?&]|%3f|%26)(?:ump|sabr)(?:=|%3d)1(?:[&#]|%26|$)")
         private val CODECS_PARAM_REGEX = Regex("codecs=\"([^\"]+)\"")
         private val VI_DATE_FORMATTER: DateTimeFormatter =

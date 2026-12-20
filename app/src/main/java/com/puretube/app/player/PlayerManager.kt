@@ -180,6 +180,7 @@ class PlayerManager(
     private var mediaController: MediaController? = null
     private var loadJob: Job? = null
     private var commentsDelayJob: Job? = null
+    private var relatedFetchJob: Job? = null
     private var progressJob: Job? = null
     private var prefetchJob: Job? = null
     private var firstFrameFallbackJob: Job? = null
@@ -190,8 +191,10 @@ class PlayerManager(
     private var hasAttemptedMuxedFallback: Boolean = false
     private var hasAttemptedHlsFallback: Boolean = false
     private var hasRetriedExpiredCache: Boolean = false
+    private var hasRetriedBadHttpAlternateClient: Boolean = false
     private var activeLoadedFromCache: Boolean = false
     private var pendingCommentsVideo: Pair<String, String>? = null
+    private var pendingRelatedVideoId: String? = null
     private var activeClickAtMs: Long = 0L
     private var activePrepareAtMs: Long = 0L
     private var loadSequenceToken: Long = 0L
@@ -273,6 +276,10 @@ class PlayerManager(
                     pendingCommentsVideo = null
                     scheduleCommentsLoad(vId, url)
                 }
+                pendingRelatedVideoId?.let { vId ->
+                    pendingRelatedVideoId = null
+                    scheduleRelatedLoad(vId)
+                }
                 schedulePrefetchTimer()
             } else if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
                 prefetchJob?.cancel()
@@ -307,30 +314,19 @@ class PlayerManager(
         override fun onPlayerError(error: PlaybackException) {
             val data = currentStreamData
             val activeId = data?.videoId ?: _uiState.value.videoId
+            val httpCode = extractHttpResponseCode(error)
+            val isBadHttp = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                httpCode in listOf(403, 404, 410)
+            val sourceClient = data?.sourceClientName
+            val clientTag = sourceClient ?: "unknown"
+            val httpDiag = if (httpCode != null) "HTTP_$httpCode" else error.errorCodeName
 
-            // If a cached googlevideo URL expired (HTTP 403/410), invalidate and re-extract once
-            if (activeLoadedFromCache &&
-                !hasRetriedExpiredCache &&
-                activeId.isNotBlank() &&
-                isHttpExpiredOrForbidden(error)
-            ) {
-                hasRetriedExpiredCache = true
-                activeLoadedFromCache = false
-                val savedPosition = mediaController?.currentPosition?.coerceAtLeast(0L) ?: 0L
-                val wasPlaying = mediaController?.playWhenReady ?: true
-                Log.w(PERF_TAG, "Cached stream HTTP 403/410 for $activeId; invalidating and refreshing")
-                streamRepository.invalidate(activeId)
-                refreshExpiredCachedStream(
-                    videoIdOrUrl = lastRequestedInput.ifBlank { activeId },
-                    resumePositionMs = savedPosition,
-                    playWhenReady = wasPlaying
-                )
-                return
-            }
+            Log.w(PERF_TAG, "onPlayerError videoId=$activeId client=$clientTag code=$httpDiag")
 
             val selected = _uiState.value.selectedQuality
             val muxedFallback = data?.muxedFallbackOption
 
+            // 1. If DASH video-only fails, try muxed fallback stream once
             if (data != null &&
                 selected?.isVideoOnly == true &&
                 muxedFallback != null &&
@@ -350,6 +346,7 @@ class PlayerManager(
                 return
             }
 
+            // 2. If HLS manifest is available and untried, try it once
             val hlsUrl = data?.hlsUrl
             if (data != null && !hlsUrl.isNullOrBlank() && selected != null && !hasAttemptedHlsFallback) {
                 hasAttemptedHlsFallback = true
@@ -362,14 +359,54 @@ class PlayerManager(
                 return
             }
 
+            // 3. On HTTP 403/410/BAD_HTTP_STATUS, invalidate cache and retry once with an alternate client
+            if (isBadHttp && !hasRetriedBadHttpAlternateClient && activeId.isNotBlank()) {
+                hasRetriedBadHttpAlternateClient = true
+                val savedPosition = mediaController?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                val wasPlaying = mediaController?.playWhenReady ?: true
+                val excluded = if (!activeLoadedFromCache &&
+                    !sourceClient.isNullOrBlank() &&
+                    sourceClient != "NEWPIPE"
+                ) {
+                    setOf(sourceClient)
+                } else {
+                    emptySet()
+                }
+                activeLoadedFromCache = false
+                hasRetriedExpiredCache = true
+                streamRepository.invalidate(activeId)
+                Log.w(
+                    PERF_TAG,
+                    "Retrying alternate stream client for $activeId after $httpDiag (excluded=$excluded)"
+                )
+                retryAfterBadHttpStatus(
+                    videoIdOrUrl = lastRequestedInput.ifBlank { activeId },
+                    resumePositionMs = savedPosition,
+                    playWhenReady = wasPlaying,
+                    excludedClients = excluded,
+                    previousDiag = "PLAYER: $httpDiag (client=$clientTag)"
+                )
+                return
+            }
+
+            // 4. Tier 3: auto-switch straight into ad-free WebView fallback instead of sticking on error
+            val autoCallback = onAutoWebViewFallback
+            if (isBadHttp && autoWebViewOnIpBlockProvider() && autoCallback != null) {
+                val targetWatchUrl = data?.watchUrl ?: _uiState.value.watchUrl
+                Log.w(PERF_TAG, "Auto-switching to ad-free WebView after $httpDiag (client=$clientTag)")
+                autoCallback(activeId, targetWatchUrl, "PLAYER: $httpDiag (client=$clientTag)")
+                return
+            }
+
             isTransitioningQueueTrack = false
             syncQueueCapabilities()
             _uiState.update {
                 it.copy(
                     isBuffering = false,
                     isPlaying = false,
-                    errorMessage = "Không thể phát luồng video (${error.errorCodeName}). Bạn có thể thử lại hoặc dùng Chế độ dự phòng (WebView).",
-                    canFallbackToWebView = it.watchUrl.isNotBlank()
+                    errorMessage = "Không thể phát luồng video ($httpDiag). Bạn có thể thử lại hoặc dùng Chế độ dự phòng (WebView).",
+                    canFallbackToWebView = it.watchUrl.isNotBlank(),
+                    diagnosticDetail = "PLAYER: $httpDiag | client=$clientTag"
                 )
             }
         }
@@ -652,22 +689,35 @@ class PlayerManager(
         )
     }
 
-    private fun refreshExpiredCachedStream(
+    private fun retryAfterBadHttpStatus(
         videoIdOrUrl: String,
         resumePositionMs: Long,
-        playWhenReady: Boolean
+        playWhenReady: Boolean,
+        excludedClients: Set<String>,
+        previousDiag: String
     ) {
         loadJob?.cancel()
+        val expectedToken = loadSequenceToken
         loadJob = scope.launch {
-            val outcome = streamRepository.loadStreamsWithMeta(videoIdOrUrl, forceRefresh = true)
+            val outcome = streamRepository.loadStreamsWithMeta(
+                videoIdOrUrl = videoIdOrUrl,
+                forceRefresh = true,
+                excludedClients = excludedClients
+            )
+            if (loadSequenceToken != expectedToken) return@launch
             when (val extraction = outcome.state) {
                 is StreamExtractionState.Success -> {
                     val data = extraction.data
                     currentStreamData = data
                     activeLoadedFromCache = false
+                    hasAttemptedMuxedFallback = false
+                    hasAttemptedHlsFallback = false
                     val controller = awaitController() ?: return@launch
                     val option = data.defaultOption
                     if (option != null) {
+                        if (data.fromAuthenticatedFallback && data.relatedVideos.isEmpty()) {
+                            pendingRelatedVideoId = data.videoId
+                        }
                         prepareOptionOnController(
                             data = data,
                             option = option,
@@ -677,6 +727,9 @@ class PlayerManager(
                             resetFirstFrame = false
                         )
                     } else if (!data.hlsUrl.isNullOrBlank()) {
+                        if (data.fromAuthenticatedFallback && data.relatedVideos.isEmpty()) {
+                            pendingRelatedVideoId = data.videoId
+                        }
                         prepareHlsOnController(
                             data = data,
                             hlsUrl = data.hlsUrl,
@@ -686,6 +739,13 @@ class PlayerManager(
                     }
                 }
                 is StreamExtractionState.Error -> {
+                    val combinedDiag = "$previousDiag | RETRY(${extraction.diagnosticDetail.orEmpty()})"
+                    val autoCallback = onAutoWebViewFallback
+                    if (autoWebViewOnIpBlockProvider() && autoCallback != null) {
+                        Log.w(PERF_TAG, "Alternate client retry failed; auto-switching to WebView ($combinedDiag)")
+                        autoCallback(extraction.videoId, extraction.watchUrl, combinedDiag)
+                        return@launch
+                    }
                     val showSignIn = extraction.isLoginRequired && !YouTubeAuthHelper.isGoogleLoggedIn()
                     _uiState.update {
                         it.copy(
@@ -696,7 +756,7 @@ class PlayerManager(
                             canFallbackToWebView = extraction.watchUrl.isNotBlank(),
                             isLoginRequiredError = extraction.isLoginRequired,
                             showGoogleSignInHint = showSignIn,
-                            diagnosticDetail = extraction.diagnosticDetail
+                            diagnosticDetail = combinedDiag
                         )
                     }
                 }
@@ -720,7 +780,9 @@ class PlayerManager(
         prefetchJob?.cancel()
         firstFrameFallbackJob?.cancel()
         commentsDelayJob?.cancel()
+        relatedFetchJob?.cancel()
         pendingCommentsVideo = null
+        pendingRelatedVideoId = null
         lastHandledEndedKey = ""
 
         val parsedId = StreamRepository.extractVideoId(preview.videoId)
@@ -761,6 +823,7 @@ class PlayerManager(
         hasAttemptedMuxedFallback = false
         hasAttemptedHlsFallback = false
         hasRetriedExpiredCache = false
+        hasRetriedBadHttpAlternateClient = false
         activeLoadedFromCache = false
         isTransitioningQueueTrack = isTransitioning
         syncQueueCapabilities()
@@ -840,6 +903,11 @@ class PlayerManager(
                     val initialOption = data.defaultOption
                     if (initialOption != null) {
                         pendingCommentsVideo = data.videoId to data.watchUrl
+                        pendingRelatedVideoId = if (data.fromAuthenticatedFallback && data.relatedVideos.isEmpty()) {
+                            data.videoId
+                        } else {
+                            null
+                        }
                         prepareOptionOnController(
                             data = data,
                             option = initialOption,
@@ -850,6 +918,11 @@ class PlayerManager(
                         )
                     } else if (!data.hlsUrl.isNullOrBlank()) {
                         pendingCommentsVideo = data.videoId to data.watchUrl
+                        pendingRelatedVideoId = if (data.fromAuthenticatedFallback && data.relatedVideos.isEmpty()) {
+                            data.videoId
+                        } else {
+                            null
+                        }
                         prepareHlsOnController(
                             data = data,
                             hlsUrl = data.hlsUrl,
@@ -1063,10 +1136,12 @@ class PlayerManager(
         cancelAutoplayCountdown()
         loadJob?.cancel()
         commentsDelayJob?.cancel()
+        relatedFetchJob?.cancel()
         progressJob?.cancel()
         prefetchJob?.cancel()
         firstFrameFallbackJob?.cancel()
         pendingCommentsVideo = null
+        pendingRelatedVideoId = null
         progressUpdatesEnabled = false
         isTransitioningQueueTrack = false
         lastHandledEndedKey = ""
@@ -1074,6 +1149,7 @@ class PlayerManager(
         activePrepareAtMs = 0L
         activeLoadedFromCache = false
         hasRetriedExpiredCache = false
+        hasRetriedBadHttpAlternateClient = false
         standaloneBackStack.clear()
         sessionPlayedIds.clear()
         currentStreamData = null
@@ -1115,10 +1191,12 @@ class PlayerManager(
         cancelAutoplayCountdown()
         loadJob?.cancel()
         commentsDelayJob?.cancel()
+        relatedFetchJob?.cancel()
         progressJob?.cancel()
         prefetchJob?.cancel()
         firstFrameFallbackJob?.cancel()
         pendingCommentsVideo = null
+        pendingRelatedVideoId = null
         mediaController?.removeListener(playerListener)
         mediaController = null
         _player.value = null
@@ -1156,6 +1234,9 @@ class PlayerManager(
             }
             data.preferredCookieHeader?.takeIf { it.isNotBlank() }?.let {
                 putString(PlaybackService.EXTRA_COOKIE_HEADER, it)
+            }
+            if (data.fromAuthenticatedFallback) {
+                putBoolean(PlaybackService.EXTRA_DISABLE_QUERY_RANGE, true)
             }
         }
 
@@ -1225,6 +1306,9 @@ class PlayerManager(
             }
             data.preferredCookieHeader?.takeIf { it.isNotBlank() }?.let {
                 putString(PlaybackService.EXTRA_COOKIE_HEADER, it)
+            }
+            if (data.fromAuthenticatedFallback) {
+                putBoolean(PlaybackService.EXTRA_DISABLE_QUERY_RANGE, true)
             }
         }
 
@@ -1388,6 +1472,18 @@ class PlayerManager(
         }
     }
 
+    private fun scheduleRelatedLoad(videoId: String) {
+        relatedFetchJob?.cancel()
+        relatedFetchJob = scope.launch {
+            delay(RELATED_AFTER_READY_DELAY_MS)
+            val items = streamRepository.fetchRelatedVideosViaWebView(videoId)
+            if (items.isNotEmpty() && _uiState.value.videoId == videoId && _uiState.value.relatedVideos.isEmpty()) {
+                _uiState.update { it.copy(relatedVideos = items) }
+                syncQueueCapabilities()
+            }
+        }
+    }
+
     /**
      * Schedules a single zero-polling timer to prefetch at most 1 upcoming track ONLY while
      * playing an active Playlist queue. Disabled for standalone videos and halted immediately
@@ -1422,19 +1518,17 @@ class PlayerManager(
     }
 
     @OptIn(UnstableApi::class)
-    private fun isHttpExpiredOrForbidden(error: PlaybackException): Boolean {
+    private fun extractHttpResponseCode(error: PlaybackException): Int? {
         var cursor: Throwable? = error.cause
         var depth = 0
         while (cursor != null && depth < 6) {
-            if (cursor is HttpDataSource.InvalidResponseCodeException &&
-                (cursor.responseCode == 403 || cursor.responseCode == 410)
-            ) {
-                return true
+            if (cursor is HttpDataSource.InvalidResponseCodeException) {
+                return cursor.responseCode
             }
             cursor = cursor.cause
             depth++
         }
-        return false
+        return null
     }
 
     private fun handlePlaybackEnded(controller: MediaController) {
@@ -1597,6 +1691,7 @@ class PlayerManager(
         private const val AUTOPLAY_COUNTDOWN_SECONDS = 5
         private const val MAX_STANDALONE_HISTORY = 20
         private const val COMMENTS_AFTER_READY_DELAY_MS = 600L
+        private const val RELATED_AFTER_READY_DELAY_MS = 450L
         private const val FIRST_FRAME_READY_FALLBACK_MS = 350L
         private const val PREFETCH_LEAD_MS = 25_000L
         private const val PROGRESS_POLL_INTERVAL_MS = 250L

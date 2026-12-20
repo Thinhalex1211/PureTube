@@ -309,10 +309,12 @@ class PlaybackService : MediaSessionService() {
             val isHls = extras?.getBoolean(EXTRA_IS_HLS, false) == true
             val customUserAgent = extras?.getString(EXTRA_USER_AGENT)?.takeIf { it.isNotBlank() }
             val customCookie = extras?.getString(EXTRA_COOKIE_HEADER)?.takeIf { it.isNotBlank() }
-            val activeDataSourceFactory: HttpDataSource.Factory = if (
-                customUserAgent != null || customCookie != null
-            ) {
-                val perSourceOkHttp = OkHttpDataSource.Factory(PureTubeHttpClient.instance).apply {
+            val disableQueryRange = extras?.getBoolean(EXTRA_DISABLE_QUERY_RANGE, false) == true
+            val isTier2Stream = disableQueryRange || customUserAgent != null || customCookie != null
+            val activeDataSourceFactory: HttpDataSource.Factory = if (isTier2Stream) {
+                // Use OkHttpDataSource directly (HTTP `Range: bytes=start-end` header only) so
+                // sensitive Tier-2 signed googlevideo URLs are never mutated with `&range=`.
+                OkHttpDataSource.Factory(PureTubeHttpClient.instance).apply {
                     if (customUserAgent != null) {
                         setUserAgent(customUserAgent)
                     }
@@ -326,7 +328,6 @@ class PlaybackService : MediaSessionService() {
                         )
                     }
                 }
-                ChunkedHttpDataSource.Factory(perSourceOkHttp)
             } else {
                 httpDataSourceFactory
             }
@@ -357,14 +358,14 @@ class PlaybackService : MediaSessionService() {
                     .setUri(videoUrl)
                     .setMimeType(MimeTypes.APPLICATION_M3U8)
                     .build()
-                return if (customUserAgent != null || customCookie != null) {
+                return if (isTier2Stream) {
                     DefaultMediaSourceFactory(activeDataSourceFactory).createMediaSource(hlsItem)
                 } else {
                     delegate.createMediaSource(hlsItem)
                 }
             }
 
-            return if (customUserAgent != null || customCookie != null) {
+            return if (isTier2Stream) {
                 DefaultMediaSourceFactory(activeDataSourceFactory).createMediaSource(mediaItem)
             } else {
                 delegate.createMediaSource(mediaItem)
@@ -550,5 +551,6 @@ class PlaybackService : MediaSessionService() {
         const val EXTRA_AUDIO_MIME = "puretube_audio_mime"
         const val EXTRA_USER_AGENT = "puretube_user_agent"
         const val EXTRA_COOKIE_HEADER = "puretube_cookie_header"
+        const val EXTRA_DISABLE_QUERY_RANGE = "puretube_disable_query_range"
     }
 }

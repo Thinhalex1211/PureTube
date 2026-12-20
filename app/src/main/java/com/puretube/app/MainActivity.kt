@@ -119,6 +119,7 @@ class MainActivity : ComponentActivity() {
             }
         )
         app.streamRepository.webViewPlayerFetcher = webViewController::fetchPlayerViaWebView
+        app.streamRepository.webViewNextFetcher = webViewController::fetchNextJsonViaWebView
 
         isLandscape.value =
             resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -326,7 +327,9 @@ class MainActivity : ComponentActivity() {
         closePlayerJob?.cancel()
         remotePlaylistJob?.cancel()
         if (!isChangingConfigurations) {
-            (application as PureTubeApp).streamRepository.webViewPlayerFetcher = null
+            val repo = (application as PureTubeApp).streamRepository
+            repo.webViewPlayerFetcher = null
+            repo.webViewNextFetcher = null
             playerManager.release()
             webViewController.destroy()
         }
