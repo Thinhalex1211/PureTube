@@ -68,7 +68,8 @@ class PlaybackService : MediaSessionService() {
         val defaultMediaSourceFactory = DefaultMediaSourceFactory(chunkedDataSourceFactory)
         val pureTubeMediaSourceFactory = PureTubeMediaSourceFactory(
             delegate = defaultMediaSourceFactory,
-            httpDataSourceFactory = chunkedDataSourceFactory
+            chunkedDataSourceFactory = chunkedDataSourceFactory,
+            directOkHttpDataSourceFactory = okHttpDataSourceFactory
         )
 
         val renderersFactory = DefaultRenderersFactory(this).apply {
@@ -299,7 +300,8 @@ class PlaybackService : MediaSessionService() {
 
     private class PureTubeMediaSourceFactory(
         private val delegate: DefaultMediaSourceFactory,
-        private val httpDataSourceFactory: HttpDataSource.Factory
+        private val chunkedDataSourceFactory: HttpDataSource.Factory,
+        private val directOkHttpDataSourceFactory: HttpDataSource.Factory
     ) : MediaSource.Factory {
 
         override fun createMediaSource(mediaItem: MediaItem): MediaSource {
@@ -308,41 +310,45 @@ class PlaybackService : MediaSessionService() {
                 ?: mediaItem.localConfiguration?.uri?.toString()
             val audioUrl = extras?.getString(EXTRA_AUDIO_URL)
             val isHls = extras?.getBoolean(EXTRA_IS_HLS, false) == true
+            val isMuxed = !isHls && audioUrl.isNullOrBlank()
             val customUserAgent = extras?.getString(EXTRA_USER_AGENT)?.takeIf { it.isNotBlank() }
             val customOrigin = extras?.getString(EXTRA_ORIGIN)?.takeIf { it.isNotBlank() }
             val customReferer = extras?.getString(EXTRA_REFERER)?.takeIf { it.isNotBlank() }
             val customCookie = extras?.getString(EXTRA_COOKIE_HEADER)?.takeIf { it.isNotBlank() }
             val sendCookies = extras?.getBoolean(EXTRA_SEND_COOKIES, customCookie != null) == true
             val disableQueryRange = extras?.getBoolean(EXTRA_DISABLE_QUERY_RANGE, false) == true
-            val bypassChunking = isHls ||
-                disableQueryRange ||
-                sendCookies ||
+            val hasCustomHeaders = sendCookies ||
                 customUserAgent != null ||
                 customOrigin != null ||
                 customReferer != null
+            // Never wrap HLS (.m3u8), muxed streams, or alternate-client URLs (ANDROID_VR / TVHTML5 / MWEB)
+            // in ChunkedHttpDataSource so signed URLs keep standard HTTP Range headers untouched.
+            val bypassChunking = isHls || isMuxed || disableQueryRange || hasCustomHeaders
             val activeDataSourceFactory: HttpDataSource.Factory = if (bypassChunking) {
-                // Use OkHttpDataSource directly (HTTP `Range: bytes=start-end` header only) and
-                // match headers strictly to the client profile that issued the stream URL.
-                OkHttpDataSource.Factory(PureTubeHttpClient.instance).apply {
-                    if (customUserAgent != null) {
-                        setUserAgent(customUserAgent)
+                if (hasCustomHeaders) {
+                    OkHttpDataSource.Factory(PureTubeHttpClient.instance).apply {
+                        if (customUserAgent != null) {
+                            setUserAgent(customUserAgent)
+                        }
+                        val headers = LinkedHashMap<String, String>()
+                        if (sendCookies && customCookie != null) {
+                            headers["Cookie"] = customCookie
+                        }
+                        if (customOrigin != null) {
+                            headers["Origin"] = customOrigin
+                        }
+                        if (customReferer != null) {
+                            headers["Referer"] = customReferer
+                        }
+                        if (headers.isNotEmpty()) {
+                            setDefaultRequestProperties(headers)
+                        }
                     }
-                    val headers = LinkedHashMap<String, String>()
-                    if (sendCookies && customCookie != null) {
-                        headers["Cookie"] = customCookie
-                    }
-                    if (customOrigin != null) {
-                        headers["Origin"] = customOrigin
-                    }
-                    if (customReferer != null) {
-                        headers["Referer"] = customReferer
-                    }
-                    if (headers.isNotEmpty()) {
-                        setDefaultRequestProperties(headers)
-                    }
+                } else {
+                    directOkHttpDataSourceFactory
                 }
             } else {
-                httpDataSourceFactory
+                chunkedDataSourceFactory
             }
 
             if (isHls && !videoUrl.isNullOrBlank()) {

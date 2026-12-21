@@ -9,6 +9,8 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 
 /**
  * Wraps an upstream [HttpDataSource] to split `googlevideo.com` progressive reads into
@@ -31,6 +33,7 @@ class ChunkedHttpDataSource(
     private var currentChunkBytesRead: Long = 0L
     private var chunkIndex: Int = 0
     private var knownTotalResourceLength: Long = C.LENGTH_UNSET.toLong()
+    private var consecutiveEarlyEofCount: Int = 0
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -53,6 +56,7 @@ class ChunkedHttpDataSource(
         isChunkingActive = true
         baseDataSpec = dataSpec
         chunkIndex = 0
+        consecutiveEarlyEofCount = 0
         val startPos = dataSpec.position.coerceAtLeast(0L)
         val originalLength = dataSpec.length
         knownTotalResourceLength = parseClenQueryParam(dataSpec.uri)
@@ -87,19 +91,18 @@ class ChunkedHttpDataSource(
         }
 
         val chunkSpec = buildRangedDataSpec(dataSpec, startPos, firstChunkLen)
-        val upstreamLen = upstream.open(chunkSpec)
+        val upstreamLen = openUpstreamWithRetry(chunkSpec)
         isOpen = true
         currentChunkRequestedLen = firstChunkLen
         currentChunkBytesRead = 0L
         nextChunkPosition = startPos
 
-        if (knownTotalResourceLength <= 0L) {
-            val contentRangeTotal = parseContentRangeTotal(upstream.responseHeaders)
-            if (contentRangeTotal > 0L) {
-                knownTotalResourceLength = contentRangeTotal
-            }
-        }
+        updateKnownTotalFromHeaders(upstream.responseHeaders)
 
+        // Only trust upstreamLen as the entire resource length when the server responded with
+        // HTTP 200 (meaning it ignored range chunking and returned the full stream). Never return
+        // a single chunk's length on HTTP 206, which would cause Media3 extractors to emit a
+        // premature EOF around minute 3-4.
         remainingTotalBytes = when {
             originalLength != C.LENGTH_UNSET.toLong() -> {
                 if (knownTotalResourceLength > 0L) {
@@ -109,7 +112,7 @@ class ChunkedHttpDataSource(
                 }
             }
             knownTotalResourceLength > 0L -> (knownTotalResourceLength - startPos).coerceAtLeast(0L)
-            upstreamLen != C.LENGTH_UNSET.toLong() && upstreamLen < firstChunkLen -> upstreamLen
+            upstream.responseCode == HTTP_OK && upstreamLen != C.LENGTH_UNSET.toLong() -> upstreamLen
             else -> C.LENGTH_UNSET.toLong()
         }
         return remainingTotalBytes
@@ -137,6 +140,7 @@ class ChunkedHttpDataSource(
 
             val bytesRead = upstream.read(buffer, offset, cappedLength)
             if (bytesRead != C.RESULT_END_OF_INPUT) {
+                consecutiveEarlyEofCount = 0
                 currentChunkBytesRead += bytesRead
                 nextChunkPosition += bytesRead
                 if (remainingTotalBytes != C.LENGTH_UNSET.toLong()) {
@@ -148,9 +152,26 @@ class ChunkedHttpDataSource(
             if (remainingTotalBytes == 0L) {
                 return C.RESULT_END_OF_INPUT
             }
-            if (currentChunkBytesRead < currentChunkRequestedLen) {
+            if (knownTotalResourceLength > 0L && nextChunkPosition >= knownTotalResourceLength) {
                 remainingTotalBytes = 0L
                 return C.RESULT_END_OF_INPUT
+            }
+
+            // If the server closed the current chunk early before delivering `currentChunkRequestedLen`
+            // (and we have NOT reached totalLength), seamlessly reopen the next chunk from
+            // `nextChunkPosition` instead of returning a premature EOF to ExoPlayer.
+            if (currentChunkBytesRead < currentChunkRequestedLen) {
+                if (currentChunkBytesRead == 0L) {
+                    consecutiveEarlyEofCount++
+                    if (consecutiveEarlyEofCount > MAX_EARLY_EOF_RETRIES) {
+                        remainingTotalBytes = 0L
+                        return C.RESULT_END_OF_INPUT
+                    }
+                } else {
+                    consecutiveEarlyEofCount = 0
+                }
+            } else {
+                consecutiveEarlyEofCount = 0
             }
 
             if (!openNextChunk()) {
@@ -192,10 +213,14 @@ class ChunkedHttpDataSource(
         val nextSpec = buildRangedDataSpec(template, nextChunkPosition, nextLen)
 
         return try {
-            val upstreamLen = upstream.open(nextSpec)
+            val upstreamLen = openUpstreamWithRetry(nextSpec)
             isOpen = true
             currentChunkRequestedLen = nextLen
             currentChunkBytesRead = 0L
+            val learnedNewTotal = updateKnownTotalFromHeaders(upstream.responseHeaders)
+            if (learnedNewTotal && template.length == C.LENGTH_UNSET.toLong() && knownTotalResourceLength > 0L) {
+                remainingTotalBytes = (knownTotalResourceLength - nextChunkPosition).coerceAtLeast(0L)
+            }
             if (upstreamLen == 0L) {
                 remainingTotalBytes = 0L
                 false
@@ -210,6 +235,63 @@ class ChunkedHttpDataSource(
                 throw invalidCode
             }
         }
+    }
+
+    @Throws(HttpDataSource.HttpDataSourceException::class)
+    private fun openUpstreamWithRetry(spec: DataSpec): Long {
+        var attempt = 0
+        while (true) {
+            try {
+                return upstream.open(spec)
+            } catch (invalidCode: HttpDataSource.InvalidResponseCodeException) {
+                // HTTP status errors (403/410/416) must surface immediately so PlayerManager can
+                // refresh the stream URL or treat 416 as EOF cleanly.
+                throw invalidCode
+            } catch (error: HttpDataSource.HttpDataSourceException) {
+                val isTransient = isTransientChunkError(error)
+                if (!isTransient || attempt >= CHUNK_RETRY_DELAYS_MS.size || Thread.currentThread().isInterrupted) {
+                    throw error
+                }
+                closeUpstreamSafely()
+                val delayMs = CHUNK_RETRY_DELAYS_MS[attempt]
+                attempt++
+                try {
+                    Thread.sleep(delayMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw error
+                }
+            }
+        }
+    }
+
+    private fun isTransientChunkError(error: Throwable): Boolean {
+        var cursor: Throwable? = error
+        var depth = 0
+        while (cursor != null && depth < 5) {
+            if (cursor is HttpDataSource.InvalidResponseCodeException) {
+                return false
+            }
+            if (cursor is SocketTimeoutException ||
+                cursor is java.io.EOFException ||
+                (cursor is IOException && cursor !is InterruptedIOException)
+            ) {
+                return true
+            }
+            cursor = cursor.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun updateKnownTotalFromHeaders(headers: Map<String, List<String>>): Boolean {
+        if (knownTotalResourceLength > 0L) return false
+        val contentRangeTotal = parseContentRangeTotal(headers)
+        if (contentRangeTotal > 0L) {
+            knownTotalResourceLength = contentRangeTotal
+            return true
+        }
+        return false
     }
 
     private fun buildRangedDataSpec(
@@ -277,6 +359,7 @@ class ChunkedHttpDataSource(
         currentChunkBytesRead = 0L
         nextChunkPosition = 0L
         chunkIndex = 0
+        consecutiveEarlyEofCount = 0
         if (isOpen) {
             isOpen = false
             upstream.close()
@@ -302,7 +385,10 @@ class ChunkedHttpDataSource(
         const val FIRST_CHUNK_BYTES = 512L * 1024L
         const val SECOND_CHUNK_BYTES = 4L * 1024L * 1024L
         const val CHUNK_SIZE_BYTES = 9_500_000L
+        private const val HTTP_OK = 200
         private const val HTTP_RANGE_NOT_SATISFIABLE = 416
+        private const val MAX_EARLY_EOF_RETRIES = 2
+        private val CHUNK_RETRY_DELAYS_MS = longArrayOf(250L, 600L)
 
         private fun chunkSizeForIndex(index: Int): Long = when (index) {
             0 -> FIRST_CHUNK_BYTES
