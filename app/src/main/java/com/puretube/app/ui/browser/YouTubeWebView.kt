@@ -690,7 +690,21 @@ class YouTubeWebViewController(
         mainHandler.removeCallbacks(refreshTimeoutRunnable)
         _isPullRefreshing.value = true
         mainHandler.postDelayed(refreshTimeoutRunnable, PULL_REFRESH_TIMEOUT_MS)
-        wv.reload()
+        // Explicitly invalidate home feed SPA cache & saved scroll before reloading
+        wv.evaluateJavascript(
+            """
+            (function() {
+                window.__neyakoHomeFeedCache = null;
+                window.__neyakoHomeScrollY = 0;
+                window.__neyakoPendingHomeRestore = false;
+                window.__neyakoBypassHomeCacheOnce = true;
+            })();
+            """.trimIndent()
+        ) {
+            if (webView === wv) {
+                wv.reload()
+            }
+        }
         return true
     }
 
@@ -1000,6 +1014,7 @@ class YouTubeWebViewController(
                     null
                 )
                 view.evaluateJavascript(PoTokenManager.buildPassiveCaptureScript(), null)
+                view.evaluateJavascript(buildHomeFeedCacheScript(), null)
             } else {
                 _bottomBarHeightDp.value = 0
                 view.evaluateJavascript(
@@ -1091,8 +1106,155 @@ class YouTubeWebViewController(
         )
         if (isYouTubeHost(view.url)) {
             view.evaluateJavascript(PoTokenManager.buildPassiveCaptureScript(), null)
+            view.evaluateJavascript(buildHomeFeedCacheScript(), null)
         }
     }
+
+    private fun buildHomeFeedCacheScript(): String = """
+        (function() {
+            var CACHE_TTL_MS = 15 * 60 * 1000;
+            function isHomePath() {
+                var p = (window.location && window.location.pathname) || '';
+                var s = (window.location && window.location.search) || '';
+                return (p === '/' || p === '') && s.indexOf('search_query=') === -1 && s.indexOf('v=') === -1;
+            }
+            function getCurrentScrollY() {
+                var maxTop = Math.max(
+                    window.scrollY || window.pageYOffset || 0,
+                    (document.scrollingElement && document.scrollingElement.scrollTop) || 0,
+                    (document.documentElement && document.documentElement.scrollTop) || 0,
+                    (document.body && document.body.scrollTop) || 0
+                );
+                var containers = document.querySelectorAll('ytm-app, ytm-browse, [role="main"]');
+                for (var i = 0; i < containers.length; i++) {
+                    var el = containers[i];
+                    if (el && el.clientHeight > 0 && !el.closest('[hidden]') && (el.scrollTop || 0) > maxTop) {
+                        maxTop = el.scrollTop || 0;
+                    }
+                }
+                return maxTop;
+            }
+            function restoreHomeScrollOnce() {
+                if (!window.__neyakoPendingHomeRestore || !isHomePath()) return;
+                var targetY = Number(window.__neyakoHomeScrollY || 0);
+                if (targetY <= 0) {
+                    window.__neyakoPendingHomeRestore = false;
+                    return;
+                }
+                var attempts = 0;
+                function applyStep() {
+                    if (!window.__neyakoPendingHomeRestore || !isHomePath()) return;
+                    attempts++;
+                    try { window.scrollTo(0, targetY); } catch (e) {}
+                    try {
+                        if (document.scrollingElement) document.scrollingElement.scrollTop = targetY;
+                    } catch (e) {}
+                    if (getCurrentScrollY() >= targetY - 24 || attempts >= 6) {
+                        window.__neyakoPendingHomeRestore = false;
+                        return;
+                    }
+                    setTimeout(applyStep, 120);
+                }
+                setTimeout(applyStep, 90);
+            }
+            function isDefaultHomeBrowse(rawUrl, rawBody) {
+                if (!rawUrl || !rawBody || typeof rawBody !== 'string') return false;
+                if (String(rawUrl).indexOf('/youtubei/v1/browse') === -1) return false;
+                if (rawBody.indexOf('FEwhat_to_watch') === -1) return false;
+                try {
+                    var obj = JSON.parse(rawBody);
+                    if (!obj || obj.browseId !== 'FEwhat_to_watch') return false;
+                    if (obj.continuation) return false;
+                    if (obj.params) return false;
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            }
+            function onRouteChanged() {
+                var prev = window.__neyakoLastPath || '/';
+                var next = (window.location && window.location.pathname) || '/';
+                if (prev !== next) {
+                    window.__neyakoLastPath = next;
+                    if (isHomePath() && prev !== '/' && prev !== '' && window.__neyakoHomeFeedCache && (Date.now() - window.__neyakoHomeFeedCache.savedAt < CACHE_TTL_MS)) {
+                        window.__neyakoPendingHomeRestore = Number(window.__neyakoHomeScrollY || 0) > 0;
+                        restoreHomeScrollOnce();
+                    }
+                }
+            }
+
+            if (typeof window.__neyakoLastPath === 'undefined') {
+                window.__neyakoLastPath = (window.location && window.location.pathname) || '/';
+            }
+            if (window.__neyakoHomeCacheHooked) return;
+            window.__neyakoHomeCacheHooked = true;
+
+            if (typeof window.fetch === 'function') {
+                var prevFetch = window.fetch;
+                window.fetch = function(input, init) {
+                    try {
+                        var url = (typeof input === 'string') ? input : (input && input.url);
+                        var method = (init && init.method) ? String(init.method).toUpperCase() : ((input && input.method) ? String(input.method).toUpperCase() : 'GET');
+                        if (method === 'POST' && init && isDefaultHomeBrowse(url, init.body)) {
+                            var cached = window.__neyakoHomeFeedCache;
+                            var bypass = !!window.__neyakoBypassHomeCacheOnce;
+                            if (!bypass && cached && cached.text && (Date.now() - cached.savedAt < CACHE_TTL_MS)) {
+                                if (window.__neyakoPendingHomeRestore) {
+                                    restoreHomeScrollOnce();
+                                }
+                                return Promise.resolve(new Response(cached.text, {
+                                    status: 200,
+                                    headers: { 'Content-Type': 'application/json; charset=UTF-8' }
+                                }));
+                            }
+                            window.__neyakoBypassHomeCacheOnce = false;
+                            return prevFetch.apply(this, arguments).then(function(resp) {
+                                try {
+                                    if (resp && resp.ok) {
+                                        resp.clone().text().then(function(text) {
+                                            if (text && text.length > 200) {
+                                                window.__neyakoHomeFeedCache = { text: text, savedAt: Date.now() };
+                                            }
+                                        }).catch(function() {});
+                                    }
+                                } catch (e) {}
+                                return resp;
+                            });
+                        }
+                    } catch (e) {}
+                    return prevFetch.apply(this, arguments);
+                };
+            }
+
+            var origPush = history.pushState;
+            history.pushState = function() {
+                if (isHomePath() && !window.__neyakoPendingHomeRestore) {
+                    window.__neyakoHomeScrollY = getCurrentScrollY();
+                }
+                var res = origPush.apply(history, arguments);
+                onRouteChanged();
+                return res;
+            };
+            var origReplace = history.replaceState;
+            history.replaceState = function() {
+                var res = origReplace.apply(history, arguments);
+                onRouteChanged();
+                return res;
+            };
+            window.addEventListener('popstate', onRouteChanged);
+
+            document.addEventListener('scroll', function() {
+                if (isHomePath() && !window.__neyakoPendingHomeRestore) {
+                    window.__neyakoHomeScrollY = getCurrentScrollY();
+                }
+            }, { capture: true, passive: true });
+            function cancelRestore() {
+                window.__neyakoPendingHomeRestore = false;
+            }
+            document.addEventListener('touchstart', cancelRestore, { capture: true, passive: true });
+            document.addEventListener('wheel', cancelRestore, { capture: true, passive: true });
+        })();
+    """.trimIndent()
 
     private fun syncNavigationState(view: WebView) {
         _canGoBack.value = view.canGoBack()
@@ -1168,12 +1330,14 @@ fun YouTubeBrowserScreen(
     autoplayEnabled: Boolean,
     useAuthForIpBlock: Boolean,
     autoWebViewOnIpBlock: Boolean,
+    saveWatchHistory: Boolean,
     isObscuredByPlayer: Boolean,
     onToggleHideShorts: (Boolean) -> Unit,
     onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
     onToggleAutoplay: (Boolean) -> Unit,
     onToggleUseAuthForIpBlock: (Boolean) -> Unit,
     onToggleAutoWebViewOnIpBlock: (Boolean) -> Unit,
+    onToggleSaveWatchHistory: (Boolean) -> Unit,
     onOpenPlaylists: () -> Unit,
     onReturnToNativePlayer: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -1399,12 +1563,14 @@ fun YouTubeBrowserScreen(
             autoplayEnabled = autoplayEnabled,
             useAuthForIpBlock = useAuthForIpBlock,
             autoWebViewOnIpBlock = autoWebViewOnIpBlock,
+            saveWatchHistory = saveWatchHistory,
             streamSourceDiagnostic = lastSourceDiagnostic,
             onToggleHideShorts = onToggleHideShorts,
             onToggleDefaultWebViewPlayback = onToggleDefaultWebViewPlayback,
             onToggleAutoplay = onToggleAutoplay,
             onToggleUseAuthForIpBlock = onToggleUseAuthForIpBlock,
             onToggleAutoWebViewOnIpBlock = onToggleAutoWebViewOnIpBlock,
+            onToggleSaveWatchHistory = onToggleSaveWatchHistory,
             onDismiss = { showSettingsSheet = false }
         )
     }
@@ -1926,12 +2092,14 @@ private fun PureTubeSettingsSheet(
     autoplayEnabled: Boolean,
     useAuthForIpBlock: Boolean,
     autoWebViewOnIpBlock: Boolean,
+    saveWatchHistory: Boolean,
     streamSourceDiagnostic: String,
     onToggleHideShorts: (Boolean) -> Unit,
     onToggleDefaultWebViewPlayback: (Boolean) -> Unit,
     onToggleAutoplay: (Boolean) -> Unit,
     onToggleUseAuthForIpBlock: (Boolean) -> Unit,
     onToggleAutoWebViewOnIpBlock: (Boolean) -> Unit,
+    onToggleSaveWatchHistory: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1948,6 +2116,7 @@ private fun PureTubeSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 20.dp),
@@ -1971,6 +2140,13 @@ private fun PureTubeSettingsSheet(
                     color = Color.White
                 )
             }
+
+            SettingsSwitchCard(
+                title = "Lưu vào lịch sử YouTube (Video đã xem)",
+                subtitle = "Đồng bộ video đã xem và thanh tiến độ đỏ lên tài khoản Google khi phát bằng trình phát Native",
+                checked = saveWatchHistory,
+                onCheckedChange = onToggleSaveWatchHistory
+            )
 
             SettingsSwitchCard(
                 title = "Tự động phát video kế tiếp",

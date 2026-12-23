@@ -139,7 +139,8 @@ data class ExtractedStreamData(
     val fromAuthenticatedFallback: Boolean = false,
     val sourceClientName: String? = null,
     val authProfile: StreamAuthProfile? = null,
-    val preferHlsPlayback: Boolean = false
+    val preferHlsPlayback: Boolean = false,
+    val playbackTracking: PlaybackTrackingUrls? = null
 )
 
 /**
@@ -1510,6 +1511,104 @@ class StreamRepository(
     }
 
     /**
+     * Fetches authenticated `playbackTracking` URLs (`videostatsPlaybackUrl` +
+     * `videostatsWatchtimeUrl`) on [Dispatchers.IO] without delaying video startup.
+     *
+     * Tries direct `OkHttp` (`TVHTML5` with `Cookie` + `SAPISIDHASH` over `www.youtube.com`)
+     * first, then falls back to `YouTubeWebView` (`MWEB` / `WEB`).
+     */
+    suspend fun fetchPlaybackTrackingAuthenticated(videoId: String): PlaybackTrackingUrls? =
+        withContext(ioDispatcher) {
+            if (!YOUTUBE_ID_REGEX.matches(videoId)) return@withContext null
+            val cookieHeader = YouTubeAuthHelper.readYouTubeCookies() ?: return@withContext null
+            val sapisid = YouTubeAuthHelper.extractSapisid(cookieHeader) ?: return@withContext null
+            val locale = Locale.getDefault()
+            val hl = locale.language.takeIf { it.isNotBlank() } ?: "vi"
+            val gl = locale.country.takeIf { it.length == 2 } ?: "VN"
+            val visitorData = PoTokenManager.getVisitorData()
+            val poToken = PoTokenManager.getPoToken(videoId)
+
+            val wwwAuth = YouTubeAuthContext(
+                cookieHeader = cookieHeader,
+                sapisid = sapisid,
+                origin = YouTubeAuthHelper.YOUTUBE_ORIGIN,
+                authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
+                    sapisid,
+                    YouTubeAuthHelper.YOUTUBE_ORIGIN
+                )
+            )
+            val mobileAuth = YouTubeAuthContext(
+                cookieHeader = cookieHeader,
+                sapisid = sapisid,
+                origin = YouTubeAuthHelper.MOBILE_YOUTUBE_URL,
+                authorizationHeader = YouTubeAuthHelper.buildSapisidHash(
+                    sapisid,
+                    YouTubeAuthHelper.MOBILE_YOUTUBE_URL
+                )
+            )
+
+            // 1. Direct authenticated OkHttp TVHTML5 call (works even while WebView is paused in PiP / audio mode)
+            val directTracking = runCatching {
+                val clientJson = JSONObject().apply {
+                    put("clientName", "TVHTML5")
+                    put("clientVersion", TVHTML5_CLIENT_VERSION)
+                    put("hl", hl)
+                    put("gl", gl)
+                    if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+                }
+                val payload = JSONObject().apply {
+                    put("context", JSONObject().put("client", clientJson))
+                    put("videoId", videoId)
+                    if (!poToken.isNullOrBlank()) {
+                        put("serviceIntegrityDimensions", JSONObject().put("poToken", poToken))
+                    }
+                    put("contentCheckOk", true)
+                    put("racyCheckOk", true)
+                }
+                val reqBuilder = okhttp3.Request.Builder()
+                    .url(INNERTUBE_PLAYER_URL)
+                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", TVHTML5_USER_AGENT)
+                    .header("Origin", YouTubeAuthHelper.YOUTUBE_ORIGIN)
+                    .header("Referer", "${YouTubeAuthHelper.YOUTUBE_ORIGIN}/tv")
+                    .header("X-Origin", YouTubeAuthHelper.YOUTUBE_ORIGIN)
+                    .header("X-YouTube-Client-Name", TVHTML5_CLIENT_ID)
+                    .header("X-YouTube-Client-Version", TVHTML5_CLIENT_VERSION)
+                    .header("X-Goog-AuthUser", "0")
+                    .header("Cookie", wwwAuth.cookieHeader)
+                    .header("Authorization", wwwAuth.authorizationHeader)
+                if (!visitorData.isNullOrBlank()) {
+                    reqBuilder.header("X-Goog-Visitor-Id", visitorData)
+                }
+                PureTubeHttpClient.instance.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else WatchHistoryTracker.parsePlaybackTracking(resp.body.string())
+                }
+            }.getOrNull()
+            if (directTracking != null) return@withContext directTracking
+
+            // 2. Fallback via live Chromium YouTubeWebView (MWEB / WEB)
+            val wvFetcher = webViewPlayerFetcher ?: return@withContext null
+            val wvResult = try {
+                wvFetcher(
+                    videoId,
+                    mobileAuth,
+                    wwwAuth,
+                    true,
+                    poToken,
+                    visitorData,
+                    emptySet()
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                return@withContext null
+            }
+            wvResult.playerJson?.let { WatchHistoryTracker.parsePlaybackTracking(it) }
+        }
+
+    /**
      * Performs a lightweight fast probe (`Range: bytes=0-0`, `2.5s` timeout) with the exact
      * client headers before handing any fallback candidate to Media3.
      */
@@ -1685,7 +1784,8 @@ class StreamRepository(
             fromAuthenticatedFallback = true,
             sourceClientName = authProfile.clientName,
             authProfile = authProfile,
-            preferHlsPlayback = shouldPreferHls
+            preferHlsPlayback = shouldPreferHls,
+            playbackTracking = WatchHistoryTracker.parsePlaybackTracking(playerJsonStr)
         )
     }
 

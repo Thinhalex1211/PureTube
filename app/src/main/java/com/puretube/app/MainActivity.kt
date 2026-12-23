@@ -99,6 +99,7 @@ class MainActivity : ComponentActivity() {
             context = applicationContext,
             streamRepository = app.streamRepository,
             commentsRepository = app.commentsRepository,
+            watchHistoryTracker = app.watchHistoryTracker,
             initialAutoplayEnabled = preferences.autoplayEnabled.value,
             autoWebViewOnIpBlockProvider = { preferences.autoWebViewOnIpBlock.value },
             onAutoWebViewFallback = { videoId, watchUrl, diagnostic ->
@@ -136,6 +137,7 @@ class MainActivity : ComponentActivity() {
             val autoplayEnabled by preferences.autoplayEnabled.collectAsStateWithLifecycle()
             val useAuthForIpBlock by preferences.useAuthForIpBlock.collectAsStateWithLifecycle()
             val autoWebViewOnIpBlock by preferences.autoWebViewOnIpBlock.collectAsStateWithLifecycle()
+            val saveWatchHistory by preferences.saveWatchHistory.collectAsStateWithLifecycle()
             val playlistsVisible by isPlaylistsVisible.collectAsStateWithLifecycle()
             val activeLocalPlaylistId by selectedLocalPlaylistId.collectAsStateWithLifecycle()
             val remotePlState by remotePlaylistState.collectAsStateWithLifecycle()
@@ -190,12 +192,14 @@ class MainActivity : ComponentActivity() {
                             autoplayEnabled = autoplayEnabled,
                             useAuthForIpBlock = useAuthForIpBlock,
                             autoWebViewOnIpBlock = autoWebViewOnIpBlock,
+                            saveWatchHistory = saveWatchHistory,
                             isObscuredByPlayer = isExpandedActive || pipMode || playlistsVisible,
                             onToggleHideShorts = preferences::setHideShorts,
                             onToggleDefaultWebViewPlayback = preferences::setDefaultWebViewPlayback,
                             onToggleAutoplay = ::toggleAutoplayPreference,
                             onToggleUseAuthForIpBlock = preferences::setUseAuthForIpBlock,
                             onToggleAutoWebViewOnIpBlock = preferences::setAutoWebViewOnIpBlock,
+                            onToggleSaveWatchHistory = preferences::setSaveWatchHistory,
                             onOpenPlaylists = ::openLocalPlaylistsLibrary,
                             onReturnToNativePlayer = { videoId ->
                                 openNativePlayer(

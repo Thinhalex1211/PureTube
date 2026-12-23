@@ -30,6 +30,7 @@ import com.puretube.app.data.extractor.RelatedVideoItem
 import com.puretube.app.data.extractor.StreamExtractionState
 import com.puretube.app.data.extractor.StreamRepository
 import com.puretube.app.data.extractor.VideoQualityOption
+import com.puretube.app.data.extractor.WatchHistoryTracker
 import com.puretube.app.data.extractor.YouTubeAuthHelper
 import com.puretube.app.data.playlist.PlaylistVideoItem
 import kotlinx.coroutines.CancellationException
@@ -141,6 +142,7 @@ class PlayerManager(
     context: Context,
     private val streamRepository: StreamRepository,
     private val commentsRepository: CommentsRepository,
+    private val watchHistoryTracker: WatchHistoryTracker? = null,
     initialAutoplayEnabled: Boolean = true,
     private val autoWebViewOnIpBlockProvider: () -> Boolean = { true },
     private val onAutoWebViewFallback: ((videoId: String, watchUrl: String, diagnostic: String) -> Unit)? = null
@@ -238,6 +240,9 @@ class PlayerManager(
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             recordLastValidPosition()
+            val activeId = currentStreamData?.videoId ?: _uiState.value.videoId
+            val posMs = mediaController?.currentPosition?.coerceAtLeast(0L) ?: lastValidPositionMs
+            watchHistoryTracker?.onIsPlayingChanged(activeId, isPlaying, posMs)
             _uiState.update { it.copy(isPlaying = isPlaying) }
             syncProgressSnapshot()
             syncProgressPolling()
@@ -262,6 +267,16 @@ class PlayerManager(
                 lastHandledEndedKey = ""
                 isTransitioningQueueTrack = false
                 syncQueueCapabilities()
+                val activeData = currentStreamData
+                if (activeData != null && !_uiState.value.isLiveStream) {
+                    watchHistoryTracker?.onVideoReady(
+                        videoId = activeData.videoId,
+                        durationMs = duration,
+                        preloadedTracking = activeData.playbackTracking,
+                        currentPositionMs = ctrl.currentPosition.coerceAtLeast(0L),
+                        isPlaying = ctrl.isPlaying
+                    )
+                }
                 val targetSpeed = _uiState.value.playbackSpeed
                 if (ctrl.playbackParameters.speed != targetSpeed) {
                     ctrl.playbackParameters = PlaybackParameters(targetSpeed, NORMAL_PITCH)
@@ -875,6 +890,9 @@ class PlayerManager(
             0L
         }
         if (!isSameVideoReload || (resumeOnReloadMs == 0L && !forceRefresh)) {
+            if (!isSameVideoReload) {
+                watchHistoryTracker?.onSessionEnding(lastValidPositionMs)
+            }
             lastValidVideoId = parsedId
             lastValidPositionMs = 0L
             prematureEndRescueAnchorMs = -1L
@@ -1205,7 +1223,9 @@ class PlayerManager(
             positionMs.coerceAtLeast(0L)
         }
         val activeId = _uiState.value.videoId
+        val oldPosMs = controller.currentPosition.coerceAtLeast(0L)
         if (activeId.isNotBlank()) {
+            watchHistoryTracker?.onSeek(activeId, oldPosMs, clamped, controller.isPlaying)
             lastValidVideoId = activeId
             lastValidPositionMs = clamped
             prematureEndRescueAnchorMs = -1L
@@ -1283,6 +1303,7 @@ class PlayerManager(
     }
 
     fun stopPlayback() {
+        watchHistoryTracker?.onSessionEnding(lastValidPositionMs)
         cancelAutoplayCountdown()
         loadJob?.cancel()
         commentsDelayJob?.cancel()
@@ -1344,6 +1365,7 @@ class PlayerManager(
     }
 
     fun release() {
+        watchHistoryTracker?.onSessionEnding(lastValidPositionMs)
         cancelAutoplayCountdown()
         loadJob?.cancel()
         commentsDelayJob?.cancel()
@@ -1667,6 +1689,7 @@ class PlayerManager(
             }
             lastValidVideoId = activeId
             lastValidPositionMs = posMs
+            watchHistoryTracker?.onPositionTick(activeId, posMs)
         }
     }
 
